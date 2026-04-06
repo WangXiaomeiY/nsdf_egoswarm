@@ -1,9 +1,27 @@
-.vscode/settings.json
+.vscode/
 .catkin_workspace
+
+# ROS / colcon build artifacts
 build/
+install/
 devel/
+log/
+
+# Python caches
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+
+# Local datasets and experiment outputs
+neural_field_ego/data/*
+!neural_field_ego/data/README.md
+neural_field_ego/outputs/*
+!neural_field_ego/outputs/README.md
+
+# Local-only workspace files
+.codex
 files/
 src/CMakeLists.txt
 benchmark_haha.zip
 rebound_planner_BB.zip
-
