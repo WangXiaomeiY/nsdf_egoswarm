@@ -1,0 +1,293 @@
+#!/home/wxm/miniconda3/envs/sdf/bin/python
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import rclpy
+from cv_bridge import CvBridge
+from geometry_msgs.msg import PoseStamped
+from nav_msgs.msg import Odometry, Path as NavPath
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from sensor_msgs.msg import Image, PointCloud2
+from sensor_msgs_py import point_cloud2
+from std_msgs.msg import Float32MultiArray
+
+
+def stamp_to_ns(msg_stamp) -> int:
+    return int(msg_stamp.sec) * 1_000_000_000 + int(msg_stamp.nanosec)
+
+
+class DataRecorderNode(Node):
+    def __init__(self) -> None:
+        super().__init__("data_recorder_node")
+        self.bridge = CvBridge()
+
+        self.output_root = Path(self.declare_parameter("output_root", "/tmp/lf_dataset").value)
+        self.run_name = self.declare_parameter("run_name", "run1").value
+        self.max_frames = int(self.declare_parameter("max_frames", 800).value)
+        self.require_depth = bool(self.declare_parameter("require_depth", True).value)
+        self.require_plan_success = bool(self.declare_parameter("require_plan_success", True).value)
+        self.save_every_n_frames = max(1, int(self.declare_parameter("save_every_n_frames", 3).value))
+        self.image_height = int(self.declare_parameter("image_height", 64).value)
+        self.image_width = int(self.declare_parameter("image_width", 256).value)
+
+        self.run_dir = self.output_root / self.run_name / "raw"
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        self.manifest_path = self.output_root / self.run_name / "manifest.json"
+
+        self.latest_odom = None
+        self.latest_camera_pose = None
+        self.latest_depth = None
+        self.latest_cloud_world = np.zeros((0, 3), dtype=np.float32)
+        self.latest_reference_path = np.zeros((0, 3), dtype=np.float32)
+        self.latest_optimizer_query_path = np.zeros((0, 3), dtype=np.float32)
+        self.latest_classic_field_samples = np.zeros((0, 9), dtype=np.float32)
+        self.latest_classic_field_samples_stamp_ns = 0
+        self.last_depth_valid_pixels = 0
+        self.last_depth_max = 0.0
+        self.last_cloud_size = 0
+        self.last_effective_query_points = 0
+        self.depth_callbacks = 0
+        self.cloud_callbacks = 0
+        self.reference_path_callbacks = 0
+        self.optimizer_query_path_callbacks = 0
+        self.skip_no_odom = 0
+        self.skip_no_plan = 0
+        self.skip_no_depth = 0
+        self.skip_no_geometry = 0
+        self.skip_sampler_stride = 0
+
+        self.trigger_seen = 0
+        self.saved_frames = 0
+        self.saved_with_depth = 0
+        self.finished = False
+
+        self.create_subscription(Image, "depth", self.depth_callback, qos_profile_sensor_data)
+        self.create_subscription(Odometry, "odom", self.odom_callback, qos_profile_sensor_data)
+        self.create_subscription(PoseStamped, "camera_pose", self.camera_pose_callback, qos_profile_sensor_data)
+        self.create_subscription(PointCloud2, "cloud", self.cloud_callback, qos_profile_sensor_data)
+        self.create_subscription(NavPath, "reference_path", self.reference_path_callback, 10)
+        self.create_subscription(NavPath, "optimizer_query_path", self.optimizer_query_path_callback, 10)
+        self.create_subscription(Float32MultiArray, "classic_field_samples", self.classic_field_samples_callback, 10)
+
+    def odom_callback(self, msg: Odometry) -> None:
+        self.latest_odom = {
+            "position_world": np.array(
+                [msg.pose.pose.position.x, msg.pose.pose.position.y, msg.pose.pose.position.z],
+                dtype=np.float32,
+            ),
+            "quaternion_wxyz": np.array(
+                [
+                    msg.pose.pose.orientation.w,
+                    msg.pose.pose.orientation.x,
+                    msg.pose.pose.orientation.y,
+                    msg.pose.pose.orientation.z,
+                ],
+                dtype=np.float32,
+            ),
+            "linear_velocity_body": np.array(
+                [msg.twist.twist.linear.x, msg.twist.twist.linear.y, msg.twist.twist.linear.z],
+                dtype=np.float32,
+            ),
+        }
+
+    def camera_pose_callback(self, msg: PoseStamped) -> None:
+        self.latest_camera_pose = {
+            "position_world": np.array(
+                [msg.pose.position.x, msg.pose.position.y, msg.pose.position.z],
+                dtype=np.float32,
+            ),
+            "quaternion_wxyz": np.array(
+                [msg.pose.orientation.w, msg.pose.orientation.x, msg.pose.orientation.y, msg.pose.orientation.z],
+                dtype=np.float32,
+            ),
+        }
+
+    def cloud_callback(self, msg: PointCloud2) -> None:
+        self.cloud_callbacks += 1
+        points = list(point_cloud2.read_points(msg, field_names=("x", "y", "z"), skip_nans=True))
+        if points:
+            self.latest_cloud_world = np.asarray(
+                [[float(point[0]), float(point[1]), float(point[2])] for point in points],
+                dtype=np.float32,
+            )
+        else:
+            self.latest_cloud_world = np.zeros((0, 3), dtype=np.float32)
+        self.last_cloud_size = int(self.latest_cloud_world.shape[0])
+        if not self.require_depth:
+            self.maybe_save_frame(obs=None, stamp=msg.header.stamp)
+
+    def reference_path_callback(self, msg: NavPath) -> None:
+        self.reference_path_callbacks += 1
+        if msg.poses:
+            self.latest_reference_path = np.asarray(
+                [[pose.pose.position.x, pose.pose.position.y, pose.pose.position.z] for pose in msg.poses],
+                dtype=np.float32,
+            )
+        else:
+            self.latest_reference_path = np.zeros((0, 3), dtype=np.float32)
+
+    def optimizer_query_path_callback(self, msg: NavPath) -> None:
+        self.optimizer_query_path_callbacks += 1
+        if msg.poses:
+            self.latest_optimizer_query_path = np.asarray(
+                [[pose.pose.position.x, pose.pose.position.y, pose.pose.position.z] for pose in msg.poses],
+                dtype=np.float32,
+            )
+        else:
+            self.latest_optimizer_query_path = np.zeros((0, 3), dtype=np.float32)
+
+    def classic_field_samples_callback(self, msg: Float32MultiArray) -> None:
+        if not msg.data:
+            self.latest_classic_field_samples = np.zeros((0, 9), dtype=np.float32)
+            self.latest_classic_field_samples_stamp_ns = self.get_clock().now().nanoseconds
+            return
+        flat = np.asarray(msg.data, dtype=np.float32)
+        if flat.size % 9 != 0:
+            self.get_logger().warning("ignoring malformed classic_field_samples payload")
+            self.latest_classic_field_samples = np.zeros((0, 9), dtype=np.float32)
+            self.latest_classic_field_samples_stamp_ns = self.get_clock().now().nanoseconds
+            return
+        self.latest_classic_field_samples = flat.reshape(-1, 9)
+        self.latest_classic_field_samples_stamp_ns = self.get_clock().now().nanoseconds
+
+    def depth_callback(self, msg: Image) -> None:
+        if self.finished:
+            return
+
+        self.depth_callbacks += 1
+        depth = self.bridge.imgmsg_to_cv2(msg, desired_encoding="passthrough")
+        depth = np.asarray(depth, dtype=np.float32)
+        valid_depth = np.isfinite(depth) & (depth > 0.0)
+        self.last_depth_valid_pixels = int(valid_depth.sum())
+        self.last_depth_max = float(depth[valid_depth].max()) if np.any(valid_depth) else 0.0
+        self.latest_depth = depth
+        self.maybe_save_frame(obs=depth, stamp=msg.header.stamp)
+
+    def maybe_save_frame(self, obs: np.ndarray | None, stamp) -> None:
+        if self.finished:
+            return
+
+        self.trigger_seen += 1
+        if self.trigger_seen % self.save_every_n_frames != 0:
+            self.skip_sampler_stride += 1
+            return
+        if self.latest_odom is None:
+            self.skip_no_odom += 1
+            return
+        effective_query_path = (
+            self.latest_optimizer_query_path
+            if self.latest_optimizer_query_path.shape[0] >= 2
+            else self.latest_reference_path
+        )
+        self.last_effective_query_points = int(effective_query_path.shape[0])
+        if self.require_plan_success and effective_query_path.shape[0] < 2:
+            self.skip_no_plan += 1
+            return
+
+        obs_to_store = None
+        if obs is None and self.latest_depth is not None:
+            obs_to_store = np.asarray(self.latest_depth, dtype=np.float32)
+        elif obs is not None:
+            obs_to_store = np.asarray(obs, dtype=np.float32)
+
+        has_depth = bool(obs_to_store is not None and np.any(np.isfinite(obs_to_store) & (obs_to_store > 0.0)))
+        if self.require_depth and not has_depth:
+            self.skip_no_depth += 1
+            return
+        if not has_depth and self.latest_cloud_world.shape[0] == 0:
+            self.skip_no_geometry += 1
+            return
+
+        if has_depth:
+            obs_payload = obs_to_store[None, ...]
+            self.saved_with_depth += 1
+        else:
+            obs_payload = np.zeros((1, self.image_height, self.image_width), dtype=np.float32)
+
+        if self.latest_camera_pose is not None:
+            camera_position = self.latest_camera_pose["position_world"]
+            camera_quaternion = self.latest_camera_pose["quaternion_wxyz"]
+        else:
+            camera_position = self.latest_odom["position_world"]
+            camera_quaternion = self.latest_odom["quaternion_wxyz"]
+
+        payload = {
+            "obs": obs_payload,
+            "has_depth": np.asarray([int(has_depth)], dtype=np.uint8),
+            "timestamp_ns": np.asarray([stamp_to_ns(stamp)], dtype=np.int64),
+            "odom_position_world": self.latest_odom["position_world"],
+            "odom_quaternion_wxyz": self.latest_odom["quaternion_wxyz"],
+            "odom_linear_velocity_body": self.latest_odom["linear_velocity_body"],
+            "camera_position_world": camera_position,
+            "camera_quaternion_wxyz": camera_quaternion,
+            "cloud_world": self.latest_cloud_world,
+            "reference_path_world": self.latest_reference_path,
+            "optimizer_query_path_world": self.latest_optimizer_query_path,
+            "classic_field_samples_world": self.latest_classic_field_samples,
+            "classic_field_samples_stamp_ns": np.asarray([self.latest_classic_field_samples_stamp_ns], dtype=np.int64),
+        }
+
+        frame_path = self.run_dir / f"frame_{self.saved_frames:05d}.npz"
+        np.savez_compressed(frame_path, **payload)
+        self.saved_frames += 1
+
+        if self.saved_frames % 20 == 0:
+            self.get_logger().info(f"saved {self.saved_frames} frames to {self.run_dir}")
+
+        if self.saved_frames >= self.max_frames:
+            self.finished = True
+            self.write_manifest()
+            self.get_logger().info("recording complete, shutting down")
+            rclpy.shutdown()
+
+    def write_manifest(self) -> None:
+        manifest = {
+            "run_name": self.run_name,
+            "saved_frames": self.saved_frames,
+            "max_frames": self.max_frames,
+            "require_depth": self.require_depth,
+            "require_plan_success": self.require_plan_success,
+            "save_every_n_frames": self.save_every_n_frames,
+            "image_height": self.image_height,
+            "image_width": self.image_width,
+            "saved_with_depth": self.saved_with_depth,
+            "raw_dir": str(self.run_dir),
+            "trigger_seen": self.trigger_seen,
+            "depth_callbacks": self.depth_callbacks,
+            "cloud_callbacks": self.cloud_callbacks,
+            "reference_path_callbacks": self.reference_path_callbacks,
+            "optimizer_query_path_callbacks": self.optimizer_query_path_callbacks,
+            "skip_sampler_stride": self.skip_sampler_stride,
+            "skip_no_odom": self.skip_no_odom,
+            "skip_no_plan": self.skip_no_plan,
+            "skip_no_depth": self.skip_no_depth,
+            "skip_no_geometry": self.skip_no_geometry,
+            "last_depth_valid_pixels": self.last_depth_valid_pixels,
+            "last_depth_max": self.last_depth_max,
+            "last_cloud_size": self.last_cloud_size,
+            "last_effective_query_points": self.last_effective_query_points,
+        }
+        self.manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        self.manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+
+def main() -> None:
+    rclpy.init()
+    node = DataRecorderNode()
+    try:
+        rclpy.spin(node)
+    finally:
+        if not node.finished:
+            node.write_manifest()
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,10 @@
+geometry_msgs/Point[] query_points_world
+---
+bool success
+float32[] distances
+geometry_msgs/Vector3[] gradients_world
+float32[] supports
+float32[] latent
+float32 latency_ms
+string observation_source
+string message

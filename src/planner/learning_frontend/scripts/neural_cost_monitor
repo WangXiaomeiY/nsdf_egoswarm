@@ -1,0 +1,707 @@
+#!/home/wxm/miniconda3/envs/sdf/bin/python
+
+from __future__ import annotations
+
+import math
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import rclpy
+import torch
+from cv_bridge import CvBridge
+from geometry_msgs.msg import Point, Vector3
+from nav_msgs.msg import Odometry, Path as NavPath
+from rclpy.duration import Duration
+from rclpy.node import Node
+from sensor_msgs.msg import Image, PointCloud2
+from sensor_msgs_py import point_cloud2
+from std_msgs.msg import ColorRGBA, Float32, Float32MultiArray
+from visualization_msgs.msg import Marker
+
+from learning_frontend.srv import BatchDistanceFieldQuery
+
+
+WORKSPACE_ROOT = Path(__file__).resolve().parents[4]
+NEURAL_FIELD_ROOT = WORKSPACE_ROOT / "neural_field_ego"
+if str(NEURAL_FIELD_ROOT) not in sys.path:
+    sys.path.insert(0, str(NEURAL_FIELD_ROOT))
+
+from src.models.neural_field import build_model_from_checkpoint  # noqa: E402
+from src.planner_adapter.obstacle_cost import ModelDistanceFieldProvider, ObstacleCostAdapter  # noqa: E402
+from src.utils.geometry import (  # noqa: E402
+    project_body_cloud_to_range_image,
+    rotate_vectors_body_to_world,
+    transform_points_world_to_body,
+)
+from src.utils.io import load_checkpoint, load_yaml, resolve_device  # noqa: E402
+
+
+def _structured_points_to_xyz(msg: PointCloud2) -> np.ndarray:
+    points = list(point_cloud2.read_points(msg, field_names=("x", "y", "z"), skip_nans=True))
+    if not points:
+        return np.zeros((0, 3), dtype=np.float32)
+    return np.asarray([[float(point[0]), float(point[1]), float(point[2])] for point in points], dtype=np.float32)
+
+
+class NeuralCostMonitor(Node):
+    def __init__(self) -> None:
+        super().__init__("neural_cost_monitor")
+        self.bridge = CvBridge()
+
+        checkpoint_path = Path(str(self.declare_parameter("checkpoint_path", "").value)).expanduser()
+        config_path_raw = str(self.declare_parameter("config_path", "").value).strip()
+        safe_margin = float(self.declare_parameter("safe_margin", 0.4).value)
+        self.safe_margin = safe_margin
+        self.max_cloud_points = max(0, int(self.declare_parameter("max_cloud_points", 6000).value))
+        self.path_stride = max(1, int(self.declare_parameter("path_stride", 1).value))
+        self.min_path_points = max(2, int(self.declare_parameter("min_path_points", 4).value))
+        self.gradient_scale = float(self.declare_parameter("gradient_scale", 0.35).value)
+        self.prefer_optimizer_query_path = bool(self.declare_parameter("prefer_optimizer_query_path", True).value)
+        self.optimizer_query_wait_sec = max(
+            0.0,
+            float(self.declare_parameter("optimizer_query_wait_sec", 0.75).value),
+        )
+        self.max_guidance_samples = max(0, int(self.declare_parameter("max_guidance_samples", 12).value))
+        self.guidance_publish_penalty_floor = max(
+            0.0,
+            float(self.declare_parameter("guidance_publish_penalty_floor", 1.0e-6).value),
+        )
+        self.guidance_support_radius = max(
+            0.0,
+            float(self.declare_parameter("guidance_support_radius", 0.55).value),
+        )
+        self.guidance_min_index_separation = max(
+            0,
+            int(self.declare_parameter("guidance_min_index_separation", 2).value),
+        )
+        self.log_every_n = max(1, int(self.declare_parameter("log_every_n", 5).value))
+
+        if not checkpoint_path.is_file():
+            raise FileNotFoundError(f"checkpoint_path not found: {checkpoint_path}")
+
+        checkpoint = load_checkpoint(checkpoint_path, map_location="cpu")
+        if "config" in checkpoint:
+            config = checkpoint["config"]
+        elif config_path_raw:
+            config = load_yaml(config_path_raw)
+        else:
+            raise ValueError("checkpoint did not contain config and config_path was not provided")
+
+        self.device = resolve_device(config.get("device"))
+        model, legacy_checkpoint_mode = build_model_from_checkpoint(checkpoint, config)
+        model = model.to(self.device)
+        self.provider = ModelDistanceFieldProvider(model)
+        self.adapter = ObstacleCostAdapter(self.provider, safe_margin=safe_margin)
+
+        data_cfg = config["data"]
+        self.image_height = int(data_cfg["image_height"])
+        self.image_width = int(data_cfg["image_width"])
+        self.hfov_rad = math.radians(float(data_cfg["hfov_deg"]))
+        self.vfov_rad = math.radians(float(data_cfg["vfov_deg"]))
+        self.d_max = float(data_cfg["d_max"])
+
+        self.latest_odom: dict[str, np.ndarray] | None = None
+        self.latest_depth: np.ndarray | None = None
+        self.latest_cloud_world = np.zeros((0, 3), dtype=np.float32)
+        self.seen_optimizer_query_path = False
+        self.evaluation_count = 0
+        self.start_time = self.get_clock().now()
+
+        self.create_subscription(Image, "depth", self.depth_callback, 10)
+        self.create_subscription(Odometry, "odom", self.odom_callback, 10)
+        self.create_subscription(PointCloud2, "cloud", self.cloud_callback, 10)
+        self.create_subscription(NavPath, "reference_path", self.reference_path_callback, 10)
+        self.create_subscription(NavPath, "optimizer_query_path", self.optimizer_query_path_callback, 10)
+        self.create_subscription(Float32MultiArray, "classic_field_samples", self.classic_field_samples_callback, 10)
+
+        self.cost_pub = self.create_publisher(Float32, "neural_obstacle_cost", 10)
+        self.sample_pub = self.create_publisher(Float32MultiArray, "neural_field_samples", 10)
+        self.clearance_pub = self.create_publisher(Float32MultiArray, "neural_clearance", 10)
+        self.penalty_pub = self.create_publisher(Float32MultiArray, "neural_penalty", 10)
+        self.support_pub = self.create_publisher(Float32MultiArray, "neural_support", 10)
+        self.gradient_pub = self.create_publisher(Marker, "neural_pointwise_gradient", 10)
+        self.active_point_pub = self.create_publisher(Marker, "neural_active_points", 10)
+        self.classic_gradient_pub = self.create_publisher(Marker, "classic_pointwise_gradient", 10)
+        self.classic_active_point_pub = self.create_publisher(Marker, "classic_active_points", 10)
+        self.query_service = self.create_service(
+            BatchDistanceFieldQuery,
+            "query_distance_field",
+            self.handle_query_distance_field,
+        )
+
+        checkpoint_mode = "legacy" if legacy_checkpoint_mode else "current"
+        self.get_logger().info(
+            f"loaded neural field checkpoint={checkpoint_path} mode={checkpoint_mode} "
+            f"device={self.device} safe_margin={safe_margin:.3f}"
+        )
+
+    def odom_callback(self, msg: Odometry) -> None:
+        self.latest_odom = {
+            "position_world": np.array(
+                [msg.pose.pose.position.x, msg.pose.pose.position.y, msg.pose.pose.position.z],
+                dtype=np.float32,
+            ),
+            "quaternion_wxyz": np.array(
+                [
+                    msg.pose.pose.orientation.w,
+                    msg.pose.pose.orientation.x,
+                    msg.pose.pose.orientation.y,
+                    msg.pose.pose.orientation.z,
+                ],
+                dtype=np.float32,
+            ),
+        }
+
+    def depth_callback(self, msg: Image) -> None:
+        depth = self.bridge.imgmsg_to_cv2(msg, desired_encoding="passthrough")
+        self.latest_depth = np.asarray(depth, dtype=np.float32)
+
+    def cloud_callback(self, msg: PointCloud2) -> None:
+        self.latest_cloud_world = _structured_points_to_xyz(msg)
+
+    def reference_path_callback(self, msg: NavPath) -> None:
+        if self.prefer_optimizer_query_path:
+            if self.seen_optimizer_query_path:
+                return
+            startup_wait = Duration(seconds=self.optimizer_query_wait_sec)
+            if startup_wait.nanoseconds > 0 and (self.get_clock().now() - self.start_time) < startup_wait:
+                return
+        self.evaluate_path(msg, path_source="reference_path")
+
+    def optimizer_query_path_callback(self, msg: NavPath) -> None:
+        if len(msg.poses) < self.min_path_points:
+            return
+        self.seen_optimizer_query_path = True
+        self.evaluate_path(msg, path_source="optimizer_query_path")
+
+    def classic_field_samples_callback(self, msg: Float32MultiArray) -> None:
+        (
+            sample_points,
+            sample_gradients,
+            sample_clearances,
+            sample_penalties,
+            _sample_indices,
+        ) = self.parse_field_samples(msg)
+
+        gradient_marker = self.build_gradient_marker_from_samples(
+            sample_points,
+            sample_gradients,
+            sample_penalties,
+            frame_id="world",
+            namespace="classic_pointwise_gradient",
+            rgb=(0.22, 0.93, 0.98),
+            alpha=0.88,
+            line_width=0.035,
+        )
+        self.classic_gradient_pub.publish(gradient_marker)
+
+        active_marker = self.build_active_point_marker_from_samples(
+            sample_points,
+            sample_clearances,
+            sample_penalties,
+            frame_id="world",
+            namespace="classic_active_points",
+            palette="classic",
+            scale=0.18,
+        )
+        self.classic_active_point_pub.publish(active_marker)
+
+    def evaluate_path(self, msg: NavPath, path_source: str) -> None:
+        path_world = np.asarray(
+            [[pose.pose.position.x, pose.pose.position.y, pose.pose.position.z] for pose in msg.poses],
+            dtype=np.float32,
+        )
+        if self.path_stride > 1:
+            path_world = path_world[:: self.path_stride]
+        if path_world.shape[0] < self.min_path_points:
+            return
+
+        query_result = self.query_world_points(torch.from_numpy(path_world).float())
+        if query_result is None:
+            return
+
+        path_world_tensor = query_result["points_world"]
+        obs_source = query_result["obs_source"]
+        distances = query_result["distances"]
+        clearance_grad_world = query_result["clearance_grad_world"]
+        supports = query_result["supports"]
+        penalties = query_result["penalties"]
+        guidance_indices = self.select_guidance_indices(penalties)
+        guidance_indices = self.filter_guidance_indices_with_observation(path_world_tensor, guidance_indices)
+
+        self.publish_field_samples(
+            self.sample_pub,
+            path_world_tensor,
+            clearance_grad_world,
+            distances,
+            penalties,
+            guidance_indices,
+        )
+        self.publish_scalar_array(self.clearance_pub, distances)
+        self.publish_scalar_array(self.penalty_pub, penalties)
+        self.publish_scalar_array(self.support_pub, supports)
+
+        cost_msg = Float32()
+        cost_msg.data = float(query_result["cost"].item())
+        self.cost_pub.publish(cost_msg)
+
+        # Visualize the clearance-increase direction, i.e. the direction that
+        # a simple obstacle-only descent step would move toward.
+        marker = self.build_gradient_marker(
+            path_world_tensor,
+            clearance_grad_world,
+            penalties,
+            guidance_indices,
+            frame_id=msg.header.frame_id or "world",
+        )
+        self.gradient_pub.publish(marker)
+        active_marker = self.build_active_point_marker(
+            path_world_tensor,
+            distances,
+            penalties,
+            guidance_indices,
+            frame_id=msg.header.frame_id or "world",
+        )
+        self.active_point_pub.publish(active_marker)
+
+        self.evaluation_count += 1
+        if self.evaluation_count % self.log_every_n == 0:
+            self.get_logger().info(
+                "neural cost="
+                f"{cost_msg.data:.4f} min_clearance={float(distances.min().item()):.4f} "
+                f"mean_support={float(supports.mean().item()):.4f} "
+                f"num_points={int(distances.numel())} published_samples={int(guidance_indices.numel())} "
+                f"obs_source={obs_source} query_source={path_source}"
+            )
+
+    def query_world_points(self, points_world: torch.Tensor) -> dict[str, torch.Tensor | str | float] | None:
+        if self.latest_odom is None:
+            return None
+        if points_world.ndim != 2 or points_world.shape[0] == 0 or points_world.shape[1] != 3:
+            return None
+
+        obs_tensor, obs_source = self.build_observation()
+        if obs_tensor is None:
+            return None
+
+        odom_position = torch.from_numpy(self.latest_odom["position_world"]).float()
+        odom_quaternion = torch.from_numpy(self.latest_odom["quaternion_wxyz"]).float()
+        points_world = points_world.float()
+        points_body = transform_points_world_to_body(points_world, odom_position, odom_quaternion)
+
+        obs_batched = obs_tensor.unsqueeze(0).to(self.device)
+        points_body_batched = points_body.unsqueeze(0).to(self.device)
+
+        start_time = time.perf_counter()
+        with torch.enable_grad():
+            latent_batched = self.provider.model.encode(obs_batched)
+            distances_batched, clearance_grad_body_batched, supports_batched = self.provider.model.query_with_grad(
+                latent_batched,
+                points_body_batched,
+            )
+        latency_ms = float((time.perf_counter() - start_time) * 1000.0)
+
+        distances = distances_batched[0, :, 0].detach().cpu()
+        clearance_grad_body = clearance_grad_body_batched[0].detach().cpu()
+        supports = supports_batched[0, :, 0].detach().cpu()
+        latent = latent_batched[0].detach().cpu()
+        clearance_grad_world = rotate_vectors_body_to_world(clearance_grad_body, odom_quaternion)
+        slack = torch.relu(torch.full_like(distances, self.safe_margin) - distances)
+        penalties = slack.square()
+        pointwise_grad_body = -2.0 * slack.unsqueeze(-1) * clearance_grad_body
+        pointwise_grad_world = rotate_vectors_body_to_world(pointwise_grad_body, odom_quaternion)
+        cost = penalties.sum()
+
+        return {
+            "points_world": points_world.cpu(),
+            "distances": distances,
+            "clearance_grad_world": clearance_grad_world,
+            "pointwise_grad_world": pointwise_grad_world,
+            "supports": supports,
+            "latent": latent,
+            "penalties": penalties,
+            "cost": cost,
+            "obs_source": obs_source,
+            "latency_ms": latency_ms,
+        }
+
+    def handle_query_distance_field(
+        self,
+        request: BatchDistanceFieldQuery.Request,
+        response: BatchDistanceFieldQuery.Response,
+    ) -> BatchDistanceFieldQuery.Response:
+        if not request.query_points_world:
+            response.success = False
+            response.message = "empty_query_points"
+            response.observation_source = "none"
+            return response
+
+        points_world = torch.tensor(
+            [[point.x, point.y, point.z] for point in request.query_points_world],
+            dtype=torch.float32,
+        )
+        query_result = self.query_world_points(points_world)
+        if query_result is None:
+            response.success = False
+            response.message = "observation_unavailable"
+            response.observation_source = "none"
+            return response
+
+        distances = query_result["distances"]
+        gradients_world = query_result["clearance_grad_world"]
+        supports = query_result["supports"]
+        latent = query_result["latent"]
+        response.success = True
+        response.distances = [float(value) for value in distances.tolist()]
+        response.gradients_world = [
+            Vector3(x=float(grad[0]), y=float(grad[1]), z=float(grad[2]))
+            for grad in gradients_world.tolist()
+        ]
+        response.supports = [float(value) for value in supports.tolist()]
+        response.latent = [float(value) for value in latent.tolist()]
+        response.latency_ms = float(query_result["latency_ms"])
+        response.observation_source = str(query_result["obs_source"])
+        response.message = "ok"
+        return response
+
+    def build_observation(self) -> tuple[torch.Tensor | None, str]:
+        if self.latest_depth is not None:
+            depth = torch.from_numpy(self.latest_depth).float()
+            if depth.ndim == 2:
+                depth = depth.unsqueeze(0)
+            if bool(torch.any(torch.isfinite(depth) & (depth > 0.0))):
+                return depth, "depth"
+
+        if self.latest_odom is None or self.latest_cloud_world.shape[0] == 0:
+            return None, "none"
+
+        cloud_world = self.latest_cloud_world
+        if self.max_cloud_points > 0 and cloud_world.shape[0] > self.max_cloud_points:
+            indices = np.random.choice(cloud_world.shape[0], size=self.max_cloud_points, replace=False)
+            cloud_world = cloud_world[indices]
+
+        cloud_world_tensor = torch.from_numpy(cloud_world).float()
+        odom_position = torch.from_numpy(self.latest_odom["position_world"]).float()
+        odom_quaternion = torch.from_numpy(self.latest_odom["quaternion_wxyz"]).float()
+        cloud_body = transform_points_world_to_body(cloud_world_tensor, odom_position, odom_quaternion)
+        max_range = max(
+            self.d_max,
+            float(torch.linalg.norm(cloud_body, dim=-1).max().item()) if cloud_body.numel() > 0 else self.d_max,
+        )
+        obs = project_body_cloud_to_range_image(
+            cloud_body,
+            height=self.image_height,
+            width=self.image_width,
+            hfov_rad=self.hfov_rad,
+            vfov_rad=self.vfov_rad,
+            max_range=max_range,
+        ).cpu()
+        return obs, "cloud"
+
+    @staticmethod
+    def publish_scalar_array(pub, values: torch.Tensor) -> None:
+        msg = Float32MultiArray()
+        msg.data = [float(value) for value in values.tolist()]
+        pub.publish(msg)
+
+    @staticmethod
+    def publish_field_samples(
+        pub,
+        path_world: torch.Tensor,
+        clearance_gradients_world: torch.Tensor,
+        clearances: torch.Tensor,
+        penalties: torch.Tensor,
+        sample_indices: torch.Tensor,
+    ) -> None:
+        msg = Float32MultiArray()
+        if sample_indices.numel() == 0:
+            pub.publish(msg)
+            return
+
+        path_subset = path_world.index_select(0, sample_indices)
+        gradient_subset = clearance_gradients_world.index_select(0, sample_indices)
+        clearance_subset = clearances.index_select(0, sample_indices)
+        penalty_subset = penalties.index_select(0, sample_indices)
+
+        flattened_with_geometry: list[float] = []
+        for sample_index, point, gradient, clearance, penalty in zip(
+            sample_indices.tolist(),
+            path_subset.tolist(),
+            gradient_subset.tolist(),
+            clearance_subset.tolist(),
+            penalty_subset.tolist(),
+        ):
+            flattened_with_geometry.extend(
+                [
+                    float(point[0]),
+                    float(point[1]),
+                    float(point[2]),
+                    float(gradient[0]),
+                    float(gradient[1]),
+                    float(gradient[2]),
+                    float(clearance),
+                    float(penalty),
+                    float(sample_index),
+                ]
+            )
+        msg.data = flattened_with_geometry
+        pub.publish(msg)
+
+    @staticmethod
+    def parse_field_samples(
+        msg: Float32MultiArray,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        if not msg.data:
+            empty_points = torch.zeros((0, 3), dtype=torch.float32)
+            empty_scalars = torch.zeros((0,), dtype=torch.float32)
+            empty_indices = torch.zeros((0,), dtype=torch.long)
+            return empty_points, empty_points.clone(), empty_scalars, empty_scalars.clone(), empty_indices
+
+        flat = torch.tensor(list(msg.data), dtype=torch.float32)
+        if flat.numel() % 9 != 0:
+            empty_points = torch.zeros((0, 3), dtype=torch.float32)
+            empty_scalars = torch.zeros((0,), dtype=torch.float32)
+            empty_indices = torch.zeros((0,), dtype=torch.long)
+            return empty_points, empty_points.clone(), empty_scalars, empty_scalars.clone(), empty_indices
+
+        samples = flat.view(-1, 9)
+        return (
+            samples[:, 0:3],
+            samples[:, 3:6],
+            samples[:, 6],
+            samples[:, 7],
+            samples[:, 8].to(dtype=torch.long),
+        )
+
+    def select_guidance_indices(self, penalties: torch.Tensor) -> torch.Tensor:
+        candidate_indices = torch.nonzero(penalties > self.guidance_publish_penalty_floor, as_tuple=False).flatten()
+        if candidate_indices.numel() == 0:
+            return candidate_indices
+
+        candidate_penalties = penalties.index_select(0, candidate_indices)
+        order = torch.argsort(candidate_penalties, descending=True)
+        selected_indices: list[int] = []
+        max_samples = self.max_guidance_samples if self.max_guidance_samples > 0 else candidate_indices.numel()
+        min_separation = self.guidance_min_index_separation
+
+        for ordered_idx in order.tolist():
+            index_value = int(candidate_indices[int(ordered_idx)].item())
+            if min_separation > 0 and any(abs(index_value - kept) < min_separation for kept in selected_indices):
+                continue
+            selected_indices.append(index_value)
+            if len(selected_indices) >= max_samples:
+                break
+
+        if not selected_indices:
+            return torch.zeros((0,), dtype=torch.long)
+        return torch.tensor(sorted(selected_indices), dtype=torch.long)
+
+    def filter_guidance_indices_with_observation(
+        self,
+        path_world: torch.Tensor,
+        sample_indices: torch.Tensor,
+    ) -> torch.Tensor:
+        if sample_indices.numel() == 0 or self.guidance_support_radius <= 0.0:
+            return sample_indices
+        if self.latest_cloud_world.shape[0] == 0:
+            return sample_indices
+
+        sample_points = path_world.index_select(0, sample_indices).detach().cpu().numpy()
+        cloud_world = self.latest_cloud_world
+        if self.max_cloud_points > 0 and cloud_world.shape[0] > self.max_cloud_points:
+            rng = np.random.default_rng(0)
+            sampled_indices = rng.choice(cloud_world.shape[0], size=self.max_cloud_points, replace=False)
+            cloud_world = cloud_world[sampled_indices]
+
+        diff = sample_points[:, None, :] - cloud_world[None, :, :]
+        nearest_distances = np.linalg.norm(diff, axis=-1).min(axis=1)
+        keep_mask = nearest_distances <= self.guidance_support_radius
+        if not np.any(keep_mask):
+            return torch.zeros((0,), dtype=torch.long)
+        kept = sample_indices[torch.from_numpy(keep_mask).to(sample_indices.device)]
+        return kept
+
+    def build_gradient_marker(
+        self,
+        path_world: torch.Tensor,
+        gradients_world: torch.Tensor,
+        penalties: torch.Tensor,
+        sample_indices: torch.Tensor,
+        frame_id: str,
+    ) -> Marker:
+        if sample_indices.numel() == 0:
+            empty_points = torch.zeros((0, 3), dtype=path_world.dtype)
+            empty_penalties = torch.zeros((0,), dtype=penalties.dtype)
+            return self.build_gradient_marker_from_samples(
+                empty_points,
+                empty_points.clone(),
+                empty_penalties,
+                frame_id=frame_id,
+                namespace="neural_pointwise_gradient",
+                rgb=(0.98, 0.18, 0.78),
+                alpha=0.92,
+                line_width=0.045,
+            )
+
+        return self.build_gradient_marker_from_samples(
+            path_world.index_select(0, sample_indices),
+            gradients_world.index_select(0, sample_indices),
+            penalties.index_select(0, sample_indices),
+            frame_id=frame_id,
+            namespace="neural_pointwise_gradient",
+            rgb=(0.98, 0.18, 0.78),
+            alpha=0.92,
+            line_width=0.045,
+        )
+
+    def build_gradient_marker_from_samples(
+        self,
+        sample_points: torch.Tensor,
+        sample_gradients: torch.Tensor,
+        sample_penalties: torch.Tensor,
+        frame_id: str,
+        namespace: str,
+        rgb: tuple[float, float, float],
+        alpha: float,
+        line_width: float,
+    ) -> Marker:
+        marker = Marker()
+        marker.header.frame_id = frame_id
+        marker.header.stamp = self.get_clock().now().to_msg()
+        marker.ns = namespace
+        marker.id = 0
+        marker.type = Marker.LINE_LIST
+        marker.action = Marker.ADD
+        marker.pose.orientation.w = 1.0
+        marker.scale.x = line_width
+        marker.color.r = rgb[0]
+        marker.color.g = rgb[1]
+        marker.color.b = rgb[2]
+        marker.color.a = alpha
+
+        if sample_points.numel() == 0:
+            marker.action = Marker.DELETE
+            return marker
+
+        for point, gradient, penalty in zip(
+            sample_points.tolist(),
+            sample_gradients.tolist(),
+            sample_penalties.tolist(),
+        ):
+            if float(penalty) <= 1.0e-6:
+                continue
+            start = Point(x=float(point[0]), y=float(point[1]), z=float(point[2]))
+            end = Point(
+                x=float(point[0] + self.gradient_scale * gradient[0]),
+                y=float(point[1] + self.gradient_scale * gradient[1]),
+                z=float(point[2] + self.gradient_scale * gradient[2]),
+            )
+            marker.points.append(start)
+            marker.points.append(end)
+        if not marker.points:
+            marker.action = Marker.DELETE
+        return marker
+
+    def build_active_point_marker(
+        self,
+        path_world: torch.Tensor,
+        clearances: torch.Tensor,
+        penalties: torch.Tensor,
+        sample_indices: torch.Tensor,
+        frame_id: str,
+    ) -> Marker:
+        if sample_indices.numel() == 0:
+            empty_points = torch.zeros((0, 3), dtype=path_world.dtype)
+            empty_scalars = torch.zeros((0,), dtype=clearances.dtype)
+            return self.build_active_point_marker_from_samples(
+                empty_points,
+                empty_scalars,
+                empty_scalars.clone(),
+                frame_id=frame_id,
+                namespace="neural_active_points",
+                palette="neural",
+                scale=0.22,
+            )
+
+        return self.build_active_point_marker_from_samples(
+            path_world.index_select(0, sample_indices),
+            clearances.index_select(0, sample_indices),
+            penalties.index_select(0, sample_indices),
+            frame_id=frame_id,
+            namespace="neural_active_points",
+            palette="neural",
+            scale=0.22,
+        )
+
+    def build_active_point_marker_from_samples(
+        self,
+        sample_points: torch.Tensor,
+        sample_clearances: torch.Tensor,
+        sample_penalties: torch.Tensor,
+        frame_id: str,
+        namespace: str,
+        palette: str,
+        scale: float,
+    ) -> Marker:
+        marker = Marker()
+        marker.header.frame_id = frame_id
+        marker.header.stamp = self.get_clock().now().to_msg()
+        marker.ns = namespace
+        marker.id = 0
+        marker.type = Marker.SPHERE_LIST
+        marker.action = Marker.ADD
+        marker.pose.orientation.w = 1.0
+        marker.scale.x = scale
+        marker.scale.y = scale
+        marker.scale.z = scale
+
+        if sample_points.numel() == 0:
+            marker.action = Marker.DELETE
+            return marker
+
+        max_penalty = max(float(torch.max(sample_penalties).item()), 1.0e-6)
+        for point, penalty, clearance in zip(
+            sample_points.tolist(),
+            sample_penalties.tolist(),
+            sample_clearances.tolist(),
+        ):
+            marker.points.append(Point(x=float(point[0]), y=float(point[1]), z=float(point[2])))
+            normalized_penalty = min(max(float(penalty) / max_penalty, 0.0), 1.0)
+            normalized_clearance = min(max(float(clearance) / max(self.safe_margin, 1.0e-6), 0.0), 1.0)
+            risk = min(max(0.7 * normalized_penalty + 0.3 * (1.0 - normalized_clearance), 0.0), 1.0)
+            if palette == "classic":
+                marker.colors.append(
+                    ColorRGBA(
+                        r=float(0.25 + 0.20 * risk),
+                        g=float(0.90 - 0.20 * risk),
+                        b=float(1.00 - 0.05 * risk),
+                        a=0.88,
+                    )
+                )
+            else:
+                marker.colors.append(
+                    ColorRGBA(
+                        r=1.0,
+                        g=float(0.9 - 0.72 * risk),
+                        b=float(0.08 + 0.12 * (1.0 - risk)),
+                        a=0.96,
+                    )
+                )
+        return marker
+
+
+def main() -> None:
+    rclpy.init()
+    node = NeuralCostMonitor()
+    try:
+        rclpy.spin(node)
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()
