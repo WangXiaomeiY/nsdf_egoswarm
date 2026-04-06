@@ -1,0 +1,31 @@
+seed: 42
+device: auto
+output_dir: outputs/train_vae
+
+data:
+  train_dir: data/toy/train
+  val_dir: data/toy/val
+  image_height: 64
+  image_width: 256
+  d_max: 2.0
+
+model:
+  latent_dim: 128
+  encoder_dropout_rate: 0.1
+  encoder_batchnorm: true
+
+train:
+  batch_size: 16
+  num_workers: 4
+  lr: 2.0e-4
+  lr_min: 5.0e-5
+  weight_decay: 1.0e-5
+  max_epochs: 120
+  grad_clip_norm: 5.0
+  resume_checkpoint: ""
+
+loss:
+  beta_kld: 1.0
+  beta_warmup_epochs: 20
+  near_range_weight: 2.0
+  under_estimate_weight: 0.5

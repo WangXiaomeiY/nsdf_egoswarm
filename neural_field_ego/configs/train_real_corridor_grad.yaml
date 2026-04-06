@@ -1,0 +1,54 @@
+seed: 42
+device: auto
+output_dir: /home/wxm/ego-planner-swarm/neural_field_ego/outputs/corridor_train_grad
+
+data:
+  train_dir: /home/wxm/ego-planner-swarm/neural_field_ego/data/corridor_suite/train_samples
+  val_dir: /home/wxm/ego-planner-swarm/neural_field_ego/data/corridor_suite/val_samples
+  image_height: 64
+  image_width: 256
+  hfov_deg: 90.0
+  vfov_deg: 45.0
+  num_query_points: 2048
+  d_max: 2.0
+
+sampling:
+  near_surface_ratio: 0.4
+  free_space_ratio: 0.3
+  random_volume_ratio: 0.3
+  corridor_ratio: 0.35
+  planner_direction_radius: 0.8
+  planner_direction_penalty_floor: 0.0
+  near_surface_std: 0.05
+  corridor_lateral_radius: 0.35
+  corridor_vertical_radius: 0.25
+  corridor_longitudinal_std: 0.05
+  local_volume:
+    x: [0.0, 4.0]
+    y: [-2.5, 2.5]
+    z: [-1.0, 1.0]
+
+model:
+  latent_dim: 128
+  pe_num_frequencies: 6
+  mlp_hidden_dim: 256
+  mlp_num_layers: 5
+
+train:
+  batch_size: 8
+  num_workers: 0
+  lr: 1.0e-4
+  weight_decay: 1.0e-5
+  max_epochs: 5
+  grad_clip_norm: 5.0
+
+loss:
+  lambda_d: 1.0
+  lambda_e: 0.1
+  lambda_g: 0.1
+  near_surface_weight: 3.0
+  near_surface_threshold: 0.25
+
+eval:
+  safe_margin: 0.4
+  collision_threshold: 0.05

@@ -1,0 +1,27 @@
+seed: 42
+device: auto
+checkpoint: outputs/train_run/best.pt
+output_dir: outputs/eval_run
+
+data:
+  eval_dir: data/toy/val
+  image_height: 64
+  image_width: 256
+  hfov_deg: 90.0
+  vfov_deg: 45.0
+  num_query_points: 2048
+  d_max: 2.0
+
+model:
+  latent_dim: 128
+  pe_num_frequencies: 6
+  mlp_hidden_dim: 256
+  mlp_num_layers: 5
+
+eval:
+  safe_margin: 0.4
+  collision_threshold: 0.05
+  near_surface_threshold: 0.25
+  planner_demo_steps: 25
+  planner_demo_step_size: 0.1
+

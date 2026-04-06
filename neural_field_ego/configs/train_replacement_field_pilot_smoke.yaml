@@ -1,0 +1,69 @@
+seed: 42
+device: auto
+output_dir: /home/wxm/ego-planner-swarm/neural_field_ego/outputs/real_depth_pilot_smoke_field
+
+data:
+  train_dir: /home/wxm/ego-planner-swarm/neural_field_ego/data/real_depth_suite_pilot_manual/train_samples_replacement
+  val_dir: /home/wxm/ego-planner-swarm/neural_field_ego/data/real_depth_suite_pilot_manual/val_samples_replacement
+  image_height: 480
+  image_width: 640
+  hfov_deg: 90.0
+  vfov_deg: 45.0
+  num_query_points: 2048
+  d_max: 2.0
+
+sampling:
+  near_surface_ratio: 0.4
+  free_space_ratio: 0.25
+  random_volume_ratio: 0.2
+  corridor_ratio: 0.35
+  near_surface_std: 0.05
+  corridor_lateral_radius: 0.35
+  corridor_vertical_radius: 0.25
+  corridor_longitudinal_std: 0.05
+  local_volume:
+    x: [0.0, 4.0]
+    y: [-2.5, 2.5]
+    z: [-1.0, 1.0]
+
+labeling:
+  support_margin: 0.10
+  min_valid_range: 1.0e-3
+
+model:
+  latent_dim: 128
+  pe_num_frequencies: 5
+  mlp_hidden_dim: 256
+  mlp_num_layers: 5
+  encoder_dropout_rate: 0.1
+  encoder_batchnorm: true
+  query_activation: sin
+  query_residual_mode: full
+  query_sine_w0: 20.0
+  query_dropout_rate: 0.0
+
+train:
+  batch_size: 4
+  num_workers: 0
+  lr: 1.0e-4
+  lr_min: 2.0e-5
+  weight_decay: 1.0e-5
+  max_epochs: 8
+  grad_clip_norm: 5.0
+  pretrained_encoder_checkpoint: /home/wxm/ego-planner-swarm/neural_field_ego/outputs/real_depth_pilot_smoke_vae/best.pt
+  freeze_encoder_epochs: 2
+  encoder_lr_scale: 0.25
+  resume_checkpoint: ""
+
+loss:
+  lambda_d: 1.0
+  lambda_e: 0.1
+  lambda_g: 0.2
+  lambda_s: 0.5
+  near_surface_weight: 5.0
+  near_surface_threshold: 0.25
+
+eval:
+  safe_margin: 0.4
+  collision_threshold: 0.05
+  support_threshold: 0.5

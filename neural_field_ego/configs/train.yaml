@@ -1,0 +1,73 @@
+seed: 42
+device: auto
+output_dir: outputs/train_run
+
+data:
+  train_dir: data/toy/train
+  val_dir: data/toy/val
+  image_height: 64
+  image_width: 256
+  hfov_deg: 90.0
+  vfov_deg: 45.0
+  num_query_points: 2048
+  d_max: 2.0
+
+sampling:
+  near_surface_ratio: 0.4
+  free_space_ratio: 0.3
+  random_volume_ratio: 0.3
+  corridor_ratio: 0.2
+  near_surface_std: 0.05
+  corridor_lateral_radius: 0.35
+  corridor_vertical_radius: 0.25
+  corridor_longitudinal_std: 0.05
+  local_volume:
+    x: [0.0, 4.0]
+    y: [-2.5, 2.5]
+    z: [-1.0, 1.0]
+
+labeling:
+  support_margin: 0.10
+  min_valid_range: 1.0e-3
+
+model:
+  latent_dim: 128
+  pe_num_frequencies: 6
+  mlp_hidden_dim: 256
+  mlp_num_layers: 5
+  encoder_dropout_rate: 0.1
+  encoder_batchnorm: true
+  query_activation: sin
+  query_residual_mode: full
+  query_sine_w0: 20.0
+  query_dropout_rate: 0.0
+
+train:
+  batch_size: 16
+  num_workers: 4
+  lr: 1.0e-4
+  weight_decay: 1.0e-5
+  max_epochs: 10
+  grad_clip_norm: 5.0
+  pretrained_encoder_checkpoint: ""
+
+loss:
+  lambda_d: 1.0
+  lambda_e: 0.1
+  lambda_g: 0.2
+  lambda_s: 0.5
+  near_surface_weight: 5.0
+  near_surface_threshold: 0.25
+
+eval:
+  safe_margin: 0.4
+  collision_threshold: 0.05
+  support_threshold: 0.5
+
+synthetic_scene:
+  train_samples: 96
+  val_samples: 24
+  min_spheres: 1
+  max_spheres: 3
+  min_radius: 0.2
+  max_radius: 0.55

@@ -1,0 +1,31 @@
+seed: 42
+device: auto
+output_dir: /home/wxm/ego-planner-swarm/neural_field_ego/outputs/real_depth_v1_vae
+
+data:
+  train_dir: /home/wxm/ego-planner-swarm/neural_field_ego/data/real_depth_suite_v1/train_samples_replacement
+  val_dir: /home/wxm/ego-planner-swarm/neural_field_ego/data/real_depth_suite_v1/val_samples_replacement
+  image_height: 480
+  image_width: 640
+  d_max: 2.0
+
+model:
+  latent_dim: 128
+  encoder_dropout_rate: 0.1
+  encoder_batchnorm: true
+
+train:
+  batch_size: 4
+  num_workers: 0
+  lr: 2.0e-4
+  lr_min: 5.0e-5
+  weight_decay: 1.0e-5
+  max_epochs: 120
+  grad_clip_norm: 5.0
+  resume_checkpoint: ""
+
+loss:
+  beta_kld: 1.0
+  beta_warmup_epochs: 20
+  near_range_weight: 2.5
+  under_estimate_weight: 0.5

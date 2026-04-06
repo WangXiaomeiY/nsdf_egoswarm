@@ -1,0 +1,20 @@
+seed: 42
+device: auto
+checkpoint: /home/wxm/ego-planner-swarm/neural_field_ego/outputs/real_depth_v1_classic_teacher_hard_mixed_replay_field/best.pt
+output_dir: /home/wxm/ego-planner-swarm/neural_field_ego/outputs/real_depth_v1_classic_teacher_hard_mixed_replay_eval_hardcase
+
+data:
+  eval_dir: /home/wxm/ego-planner-swarm/neural_field_ego/data/real_depth_hardcase_v1_classic_teacher/val_samples
+  image_height: 480
+  image_width: 640
+  hfov_deg: 90.0
+  vfov_deg: 45.0
+  d_max: 2.0
+
+eval:
+  batch_size: 16
+  num_workers: 0
+  safe_margin: 0.4
+  collision_threshold: 0.05
+  near_surface_threshold: 0.25
+  support_threshold: 0.5

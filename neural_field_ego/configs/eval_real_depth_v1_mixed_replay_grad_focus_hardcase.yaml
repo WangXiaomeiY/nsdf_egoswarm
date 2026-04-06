@@ -1,0 +1,31 @@
+seed: 42
+device: auto
+checkpoint: /home/wxm/ego-planner-swarm/neural_field_ego/outputs/real_depth_v1_mixed_replay_grad_focus_v2/best.pt
+output_dir: /home/wxm/ego-planner-swarm/neural_field_ego/outputs/real_depth_v1_mixed_replay_grad_focus_v2_eval_hardcase
+
+data:
+  eval_dir: /home/wxm/ego-planner-swarm/neural_field_ego/data/real_depth_hardcase_v1/val_samples
+  image_height: 480
+  image_width: 640
+  hfov_deg: 90.0
+  vfov_deg: 45.0
+  num_query_points: 2048
+  d_max: 2.0
+
+model:
+  latent_dim: 128
+  pe_num_frequencies: 5
+  mlp_hidden_dim: 256
+  mlp_num_layers: 5
+  encoder_dropout_rate: 0.1
+  encoder_batchnorm: true
+  query_activation: sin
+  query_residual_mode: full
+  query_sine_w0: 20.0
+  query_dropout_rate: 0.0
+
+eval:
+  safe_margin: 0.4
+  collision_threshold: 0.05
+  near_surface_threshold: 0.25
+  support_threshold: 0.5

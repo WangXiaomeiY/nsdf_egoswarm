@@ -1,0 +1,23 @@
+seed: 42
+device: auto
+checkpoint: /home/wxm/ego-planner-swarm/neural_field_ego/outputs/planner_grad_suite/train_grad_l03/best.pt
+output_dir: /home/wxm/ego-planner-swarm/neural_field_ego/outputs/planner_grad_suite/eval_grad_l03
+data:
+  eval_dir: /home/wxm/ego-planner-swarm/neural_field_ego/data/planner_grad_suite/val_samples
+  image_height: 64
+  image_width: 256
+  hfov_deg: 90.0
+  vfov_deg: 45.0
+  num_query_points: 2048
+  d_max: 2.0
+model:
+  latent_dim: 128
+  pe_num_frequencies: 6
+  mlp_hidden_dim: 256
+  mlp_num_layers: 5
+eval:
+  safe_margin: 0.4
+  collision_threshold: 0.05
+  near_surface_threshold: 0.25
+  planner_demo_steps: 25
+  planner_demo_step_size: 0.1
