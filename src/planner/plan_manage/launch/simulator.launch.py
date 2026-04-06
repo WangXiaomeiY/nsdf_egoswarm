@@ -25,6 +25,7 @@ def generate_launch_description():
     min_dist = LaunchConfiguration('min_dist', default=1.0)
     odometry_topic = LaunchConfiguration('odometry_topic', default='visual_slam/odom')
     drone_id = LaunchConfiguration('drone_id', default=0)
+    local_sensing_executable = LaunchConfiguration('local_sensing_executable', default='pointcloud_render_node')
 
     # DeclareLaunchArguments
     init_x_arg = DeclareLaunchArgument('init_x_', default_value=init_x, description='Initial X position')
@@ -39,6 +40,11 @@ def generate_launch_description():
     min_dist_arg = DeclareLaunchArgument('min_dist', default_value=min_dist, description='Minimum distance')
     odometry_topic_arg = DeclareLaunchArgument('odometry_topic', default_value=odometry_topic, description='Odometry topic')
     drone_id_arg = DeclareLaunchArgument('drone_id', default_value=drone_id, description='Drone ID')
+    local_sensing_executable_arg = DeclareLaunchArgument(
+        'local_sensing_executable',
+        default_value=local_sensing_executable,
+        description='Local sensing executable to launch',
+    )
     
     # 地图属性以及是否使用动力学仿真
     use_mockamap = LaunchConfiguration('use_mockamap', default=False) # map_generator or mockamap 
@@ -223,7 +229,7 @@ def generate_launch_description():
 
     pcl_render_node = Node(
         package='local_sensing',
-        executable='pcl_render_node',
+        executable=local_sensing_executable,
         name=['drone_', drone_id, '_pcl_render_node'],
         output='screen',
         parameters=[
@@ -239,7 +245,8 @@ def generate_launch_description():
             ('global_map', '/map_generator/global_cloud'),
             ('odometry', ['drone_', drone_id, '_', odometry_topic]),
             ('pcl_render_node/cloud', ['drone_', drone_id, '_pcl_render_node/cloud']),
-            ('depth', ['drone_', drone_id, '_pcl_render_node/depth'])
+            ('depth', ['drone_', drone_id, '_pcl_render_node/depth']),
+            ('camera_pose', ['drone_', drone_id, '_pcl_render_node/camera_pose'])
         ]
     )
 
@@ -259,6 +266,7 @@ def generate_launch_description():
     ld.add_action(min_dist_arg)
     ld.add_action(odometry_topic_arg)
     ld.add_action(drone_id_arg)
+    ld.add_action(local_sensing_executable_arg)
     
     ld.add_action(use_mockamap_arg)
     ld.add_action(use_dynamic_arg)

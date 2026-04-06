@@ -1,5 +1,8 @@
 // #include <fstream>
 #include <ego_planner/planner_manager.h>
+#include <algorithm>
+#include <cmath>
+#include <limits>
 #include <thread>
 #include "visualization_msgs/msg/marker.hpp" // zx-todo
 
@@ -20,6 +23,14 @@ namespace ego_planner
     node->declare_parameter("manager/planning_horizon", 5.0);
     node->declare_parameter("manager/use_distinctive_trajs", false);
     node->declare_parameter("manager/drone_id", -1);
+    node->declare_parameter("manager/use_neural_seed_shaper", true);
+    node->declare_parameter("manager/neural_seed_min_support", 0.5);
+    node->declare_parameter("manager/neural_seed_shaping_iterations", 2);
+    node->declare_parameter("manager/neural_seed_extra_margin", 0.08);
+    node->declare_parameter("manager/neural_seed_influence_radius", 0.8);
+    node->declare_parameter("manager/neural_seed_max_shift", 0.35);
+    node->declare_parameter("manager/neural_seed_neighbor_spread", 0.35);
+    node->declare_parameter("manager/neural_seed_detour_offset", 0.3);
 
     node->get_parameter("manager/max_vel", pp_.max_vel_);
     node->get_parameter("manager/max_acc", pp_.max_acc_);
@@ -29,6 +40,14 @@ namespace ego_planner
     node->get_parameter("manager/planning_horizon", pp_.planning_horizen_);
     node->get_parameter("manager/use_distinctive_trajs", pp_.use_distinctive_trajs);
     node->get_parameter("manager/drone_id", pp_.drone_id);
+    node->get_parameter("manager/use_neural_seed_shaper", use_neural_seed_shaper_);
+    node->get_parameter("manager/neural_seed_min_support", neural_seed_min_support_);
+    node->get_parameter("manager/neural_seed_shaping_iterations", neural_seed_shaping_iterations_);
+    node->get_parameter("manager/neural_seed_extra_margin", neural_seed_extra_margin_);
+    node->get_parameter("manager/neural_seed_influence_radius", neural_seed_influence_radius_);
+    node->get_parameter("manager/neural_seed_max_shift", neural_seed_max_shift_);
+    node->get_parameter("manager/neural_seed_neighbor_spread", neural_seed_neighbor_spread_);
+    node->get_parameter("manager/neural_seed_detour_offset", neural_seed_detour_offset_);
 
     local_data_.traj_id_ = 0;
     grid_map_.reset(new GridMap);
@@ -43,6 +62,550 @@ namespace ego_planner
     bspline_optimizer_->a_star_->initGridMap(grid_map_, Eigen::Vector3i(100, 100, 100));
 
     visualization_ = vis;
+  }
+
+  void EGOPlannerManager::setNeuralObstacleSamples(const std::vector<Eigen::Vector3d> &query_points,
+                                                   const std::vector<Eigen::Vector3d> &clearance_gradients,
+                                                   const std::vector<double> &clearances,
+                                                   const std::vector<double> &supports,
+                                                   const std::vector<double> &penalties,
+                                                   const std::vector<int> &control_point_indices,
+                                                   double weight_scale)
+  {
+    neural_seed_samples_.clear();
+    size_t sample_count = query_points.size();
+    sample_count = std::min(sample_count, clearance_gradients.size());
+    sample_count = std::min(sample_count, clearances.size());
+    sample_count = std::min(sample_count, supports.size());
+    neural_seed_samples_.reserve(sample_count);
+    for (size_t i = 0; i < sample_count; ++i)
+    {
+      if (!query_points[i].allFinite() || !clearance_gradients[i].allFinite() ||
+          !std::isfinite(clearances[i]) || !std::isfinite(supports[i]))
+      {
+        continue;
+      }
+      Eigen::Vector3d direction = clearance_gradients[i];
+      const double norm = direction.norm();
+      if (norm <= 1.0e-6)
+      {
+        continue;
+      }
+      direction /= norm;
+      NeuralSeedSample sample;
+      sample.query_point = query_points[i];
+      sample.direction = direction;
+      sample.clearance = clearances[i];
+      sample.support = std::clamp(supports[i], 0.0, 1.0);
+      sample.boundary_point = sample.query_point - sample.clearance * sample.direction;
+      neural_seed_samples_.push_back(sample);
+    }
+
+    bspline_optimizer_->setNeuralObstacleSamples(
+        query_points,
+        clearance_gradients,
+        clearances,
+        supports,
+        penalties,
+        control_point_indices,
+        weight_scale);
+  }
+
+  void EGOPlannerManager::setDirectNeuralContext(const std::vector<float> &latent,
+                                                 const Eigen::Vector3d &world_position,
+                                                 const Eigen::Quaterniond &world_orientation)
+  {
+    bspline_optimizer_->setDirectNeuralContext(latent, world_position, world_orientation);
+  }
+
+  void EGOPlannerManager::clearDirectNeuralContext()
+  {
+    bspline_optimizer_->clearDirectNeuralContext();
+  }
+
+  void EGOPlannerManager::clearNeuralObstacleSamples()
+  {
+    neural_seed_samples_.clear();
+    bspline_optimizer_->clearNeuralObstacleSamples();
+  }
+
+  bool EGOPlannerManager::usingDirectNeuralObstacleTerm(void) const
+  {
+    return bspline_optimizer_ && bspline_optimizer_->usingDirectNeuralObstacleTerm();
+  }
+
+  bool EGOPlannerManager::evaluateClassicalFieldAtQueryPoint(const Eigen::Vector3d &query_point,
+                                                             Eigen::Vector3d &clearance_gradient,
+                                                             double &signed_clearance,
+                                                             double &support) const
+  {
+    clearance_gradient = Eigen::Vector3d::Zero();
+    signed_clearance = 0.0;
+    support = 0.0;
+
+    if (!grid_map_ || !query_point.allFinite() || !grid_map_->isInMap(query_point))
+    {
+      return false;
+    }
+
+    Eigen::Vector3i center_idx;
+    grid_map_->posToIndex(query_point, center_idx);
+    if (!grid_map_->isInMap(center_idx))
+    {
+      return false;
+    }
+
+    const bool query_in_occupied = grid_map_->getInflateOccupancy(query_point) == 1;
+    const double resolution = grid_map_->getResolution();
+    const double reference_clearance =
+        bspline_optimizer_ ? std::max(0.2, bspline_optimizer_->getObstacleClearance()) : 0.2;
+    const double search_radius = std::max(1.5, reference_clearance * 3.0);
+    const int search_steps =
+        std::max(1, static_cast<int>(std::ceil(search_radius / std::max(1.0e-3, resolution))));
+
+    double best_sq_dist = std::numeric_limits<double>::infinity();
+    Eigen::Vector3d best_reference = Eigen::Vector3d::Zero();
+    bool found = false;
+    for (int dx = -search_steps; dx <= search_steps; ++dx)
+    {
+      for (int dy = -search_steps; dy <= search_steps; ++dy)
+      {
+        for (int dz = -search_steps; dz <= search_steps; ++dz)
+        {
+          const Eigen::Vector3i idx = center_idx + Eigen::Vector3i(dx, dy, dz);
+          if (!grid_map_->isInMap(idx))
+          {
+            continue;
+          }
+
+          const bool occupied = grid_map_->isKnownOccupied(idx);
+          const bool free = grid_map_->isKnownFree(idx);
+          if ((!query_in_occupied && !occupied) || (query_in_occupied && !free))
+          {
+            continue;
+          }
+
+          Eigen::Vector3d voxel_center;
+          grid_map_->indexToPos(idx, voxel_center);
+          const double sq_dist = (query_point - voxel_center).squaredNorm();
+          if (sq_dist < best_sq_dist)
+          {
+            best_sq_dist = sq_dist;
+            best_reference = voxel_center;
+            found = true;
+          }
+        }
+      }
+    }
+
+    if (!found)
+    {
+      if (!query_in_occupied)
+      {
+        signed_clearance = search_radius;
+        support = 1.0;
+        clearance_gradient = Eigen::Vector3d::Zero();
+        return true;
+      }
+      return false;
+    }
+
+    clearance_gradient = query_in_occupied ? (best_reference - query_point) : (query_point - best_reference);
+    const double gradient_norm = clearance_gradient.norm();
+    if (!clearance_gradient.allFinite() || gradient_norm <= 1.0e-6)
+    {
+      clearance_gradient = Eigen::Vector3d::Zero();
+      return false;
+    }
+
+    clearance_gradient /= gradient_norm;
+    signed_clearance = std::sqrt(best_sq_dist);
+    if (query_in_occupied)
+    {
+      signed_clearance = -signed_clearance;
+    }
+    support = 1.0;
+    return true;
+  }
+
+  void EGOPlannerManager::evaluateClassicalFieldAtQueryPoints(const std::vector<Eigen::Vector3d> &query_points,
+                                                              std::vector<Eigen::Vector3d> &clearance_gradients,
+                                                              std::vector<double> &clearances,
+                                                              std::vector<double> &supports) const
+  {
+    clearance_gradients.clear();
+    clearances.clear();
+    supports.clear();
+
+    clearance_gradients.reserve(query_points.size());
+    clearances.reserve(query_points.size());
+    supports.reserve(query_points.size());
+
+    for (const auto &query_point : query_points)
+    {
+      Eigen::Vector3d clearance_gradient = Eigen::Vector3d::Zero();
+      double signed_clearance = 0.0;
+      double support = 0.0;
+      evaluateClassicalFieldAtQueryPoint(query_point, clearance_gradient, signed_clearance, support);
+      clearance_gradients.push_back(clearance_gradient);
+      clearances.push_back(signed_clearance);
+      supports.push_back(std::clamp(support, 0.0, 1.0));
+    }
+  }
+
+  void EGOPlannerManager::getClassicalFieldSamples(std::vector<Eigen::Vector3d> &query_points,
+                                                   std::vector<Eigen::Vector3d> &clearance_gradients,
+                                                   std::vector<double> &clearances,
+                                                   std::vector<double> &penalties,
+                                                   std::vector<int> &control_point_indices) const
+  {
+    query_points.clear();
+    clearance_gradients.clear();
+    clearances.clear();
+    penalties.clear();
+    control_point_indices.clear();
+
+    if (!bspline_optimizer_)
+    {
+      return;
+    }
+
+    const ControlPoints cps = bspline_optimizer_->getControlPoints();
+    const int order = bspline_optimizer_->getOrder();
+    if (cps.size <= 0 || cps.points.cols() <= 0)
+    {
+      return;
+    }
+
+    if (!grid_map_)
+    {
+      return;
+    }
+
+    const int end_idx = cps.points.cols() - order;
+    for (int i = order; i < end_idx; ++i)
+    {
+      const Eigen::Vector3d query_point = cps.points.col(i);
+      Eigen::Vector3d gradient = Eigen::Vector3d::Zero();
+      double signed_clearance = 0.0;
+      double support = 0.0;
+      if (!evaluateClassicalFieldAtQueryPoint(query_point, gradient, signed_clearance, support) || support <= 0.0)
+      {
+        continue;
+      }
+
+      const double slack = std::max(0.0, cps.clearance - signed_clearance);
+      const double penalty = slack * slack;
+      query_points.push_back(query_point);
+      clearance_gradients.push_back(gradient);
+      clearances.push_back(signed_clearance);
+      penalties.push_back(penalty);
+      control_point_indices.push_back(i - order);
+    }
+  }
+
+  bool EGOPlannerManager::shapePointSetWithNeuralSamples(std::vector<Eigen::Vector3d> &point_set,
+                                                         const Eigen::Vector3d &start_pt,
+                                                         const Eigen::Vector3d &target_pt,
+                                                         const Eigen::Vector3d &detour_axis,
+                                                         double detour_scale) const
+  {
+    if (!use_neural_seed_shaper_ ||
+        !bspline_optimizer_ ||
+        !bspline_optimizer_->usingNeuralObstacleOracle() ||
+        neural_seed_samples_.empty() ||
+        point_set.size() < 3)
+    {
+      return false;
+    }
+
+    Eigen::Vector3d forward = target_pt - start_pt;
+    if (forward.norm() <= 1.0e-6 && point_set.size() >= 2)
+    {
+      forward = point_set.back() - point_set.front();
+    }
+    if (forward.norm() <= 1.0e-6)
+    {
+      return false;
+    }
+    forward.normalize();
+
+    Eigen::Vector3d detour_dir = detour_axis;
+    if (detour_dir.norm() > 1.0e-6)
+    {
+      detour_dir.normalize();
+    }
+
+    const double support_threshold = std::clamp(neural_seed_min_support_, 0.0, 1.0);
+    const double safe_margin =
+        std::max(0.05, bspline_optimizer_->getObstacleClearance() + std::max(0.0, neural_seed_extra_margin_));
+    const double influence_radius =
+        std::max(std::max(pp_.ctrl_pt_dist * 1.5, 0.35), neural_seed_influence_radius_);
+    const double max_shift = std::max(0.05, neural_seed_max_shift_);
+    const double neighbor_spread = std::clamp(neural_seed_neighbor_spread_, 0.0, 1.0);
+    const int iterations = std::max(1, neural_seed_shaping_iterations_);
+
+    bool applied_any_shift = false;
+    for (int iter = 0; iter < iterations; ++iter)
+    {
+      std::vector<Eigen::Vector3d> accumulated_shift(point_set.size(), Eigen::Vector3d::Zero());
+      std::vector<int> hit_count(point_set.size(), 0);
+      bool have_active_deficit = false;
+
+      for (size_t i = 1; i + 1 < point_set.size(); ++i)
+      {
+        const Eigen::Vector3d &point = point_set[i];
+        Eigen::Vector3d obstacle_shift = Eigen::Vector3d::Zero();
+        double obstacle_weight = 0.0;
+        double frontal_pressure = 0.0;
+
+        for (const auto &sample : neural_seed_samples_)
+        {
+          if (sample.support < support_threshold)
+          {
+            continue;
+          }
+          const double query_distance = (point - sample.query_point).norm();
+          if (query_distance > influence_radius)
+          {
+            continue;
+          }
+
+          const double signed_distance = (point - sample.boundary_point).dot(sample.direction);
+          const double deficit = safe_margin - signed_distance;
+          if (deficit <= 0.0)
+          {
+            continue;
+          }
+
+          have_active_deficit = true;
+          const double weight =
+              (1.0 - query_distance / influence_radius) * (0.35 + 0.65 * std::clamp(sample.support, 0.0, 1.0));
+          obstacle_shift += weight * deficit * sample.direction;
+          obstacle_weight += weight;
+          frontal_pressure += weight * deficit * std::max(0.0, -sample.direction.dot(forward));
+        }
+
+        if (obstacle_weight <= 1.0e-6)
+        {
+          continue;
+        }
+
+        Eigen::Vector3d shift = obstacle_shift / obstacle_weight;
+        const double path_alpha =
+            point_set.size() > 1 ? static_cast<double>(i) / static_cast<double>(point_set.size() - 1) : 0.0;
+        const double corridor_gain = 0.55 + 0.45 * std::exp(-1.8 * path_alpha);
+        if (detour_dir.norm() > 1.0e-6 && frontal_pressure > 1.0e-6 && detour_scale > 1.0e-6)
+        {
+          const double detour_gain = std::min(detour_scale, 0.65 * frontal_pressure);
+          shift += corridor_gain * detour_gain * detour_dir;
+        }
+
+        const double point_max_shift = max_shift * (i <= 2 ? 1.35 : 1.0);
+        const double shift_norm = shift.norm();
+        if (shift_norm > point_max_shift)
+        {
+          shift *= point_max_shift / shift_norm;
+        }
+        if (!shift.allFinite() || shift.norm() <= 1.0e-6)
+        {
+          continue;
+        }
+
+        accumulated_shift[i] += shift;
+        hit_count[i] += 1;
+        if (neighbor_spread > 1.0e-6)
+        {
+          if (i > 1)
+          {
+            accumulated_shift[i - 1] += neighbor_spread * shift;
+            hit_count[i - 1] += 1;
+          }
+          if (i + 1 < point_set.size() - 1)
+          {
+            accumulated_shift[i + 1] += neighbor_spread * shift;
+            hit_count[i + 1] += 1;
+          }
+        }
+      }
+
+      if (!have_active_deficit)
+      {
+        break;
+      }
+
+      bool shifted_this_iter = false;
+      for (size_t i = 1; i + 1 < point_set.size(); ++i)
+      {
+        if (hit_count[i] <= 0)
+        {
+          continue;
+        }
+        point_set[i] += accumulated_shift[i] / static_cast<double>(hit_count[i]);
+        shifted_this_iter = true;
+        applied_any_shift = true;
+      }
+      if (!shifted_this_iter)
+      {
+        break;
+      }
+    }
+
+    return applied_any_shift;
+  }
+
+  bool EGOPlannerManager::injectNeuralLaunchPrefix(std::vector<Eigen::Vector3d> &point_set,
+                                                   const Eigen::Vector3d &start_pt,
+                                                   const Eigen::Vector3d &target_pt,
+                                                   const Eigen::Vector3d &detour_axis,
+                                                   double detour_scale) const
+  {
+    if (!use_neural_seed_shaper_ ||
+        detour_axis.norm() <= 1.0e-6 ||
+        detour_scale <= 1.0e-6 ||
+        point_set.size() < 2)
+    {
+      return false;
+    }
+
+    Eigen::Vector3d forward = target_pt - start_pt;
+    if (forward.norm() <= 1.0e-6)
+    {
+      forward = point_set.back() - point_set.front();
+    }
+    if (forward.norm() <= 1.0e-6)
+    {
+      return false;
+    }
+    forward.normalize();
+
+    Eigen::Vector3d detour_dir = detour_axis.normalized();
+    const double corridor_length = (target_pt - start_pt).norm();
+    const double launch_spacing =
+        std::min(std::max(0.15, 0.65 * pp_.ctrl_pt_dist), std::max(0.2, 0.3 * corridor_length));
+    const double launch_offset =
+        std::max(0.12, std::min(std::max(0.0, detour_scale), 1.1 * pp_.ctrl_pt_dist));
+
+    Eigen::Vector3d anchor1 = start_pt + launch_spacing * forward + launch_offset * detour_dir;
+    Eigen::Vector3d anchor2 = start_pt + 2.0 * launch_spacing * forward + 0.75 * launch_offset * detour_dir;
+
+    std::vector<Eigen::Vector3d> new_point_set;
+    new_point_set.reserve(point_set.size() + 2);
+    new_point_set.push_back(point_set.front());
+    new_point_set.push_back(anchor1);
+    new_point_set.push_back(anchor2);
+
+    for (size_t i = 1; i < point_set.size(); ++i)
+    {
+      const Eigen::Vector3d &point = point_set[i];
+      if ((point - new_point_set.back()).norm() < 0.08)
+      {
+        continue;
+      }
+      new_point_set.push_back(point);
+    }
+
+    if (new_point_set.size() <= point_set.size())
+    {
+      return false;
+    }
+
+    point_set.swap(new_point_set);
+    return true;
+  }
+
+  void EGOPlannerManager::buildNeuralSeedCandidates(const std::vector<Eigen::Vector3d> &base_point_set,
+                                                    const Eigen::Vector3d &start_pt,
+                                                    const Eigen::Vector3d &target_pt,
+                                                    std::vector<std::vector<Eigen::Vector3d>> &seed_candidates) const
+  {
+    seed_candidates.clear();
+    if (base_point_set.empty())
+    {
+      return;
+    }
+
+    auto append_candidate = [&](const std::vector<Eigen::Vector3d> &candidate)
+    {
+      if (candidate.empty())
+      {
+        return;
+      }
+      for (const auto &existing : seed_candidates)
+      {
+        if (existing.size() != candidate.size())
+        {
+          continue;
+        }
+        double max_point_delta = 0.0;
+        for (size_t i = 0; i < candidate.size(); ++i)
+        {
+          max_point_delta = std::max(max_point_delta, (existing[i] - candidate[i]).norm());
+        }
+        if (max_point_delta < 0.05)
+        {
+          return;
+        }
+      }
+      seed_candidates.push_back(candidate);
+    };
+
+    std::vector<Eigen::Vector3d> primary_seed = base_point_set;
+    shapePointSetWithNeuralSamples(primary_seed, start_pt, target_pt);
+    append_candidate(primary_seed);
+
+    if (!use_neural_seed_shaper_ ||
+        !bspline_optimizer_ ||
+        !bspline_optimizer_->usingNeuralObstacleOracle() ||
+        neural_seed_samples_.empty())
+    {
+      return;
+    }
+
+    Eigen::Vector3d forward = target_pt - start_pt;
+    if (forward.norm() <= 1.0e-6)
+    {
+      forward = base_point_set.back() - base_point_set.front();
+    }
+    if (forward.norm() <= 1.0e-6)
+    {
+      return;
+    }
+    forward.normalize();
+
+    Eigen::Vector3d lateral = forward.cross(Eigen::Vector3d::UnitZ());
+    if (lateral.norm() <= 1.0e-6)
+    {
+      lateral = forward.unitOrthogonal();
+    }
+    else
+    {
+      lateral.normalize();
+    }
+
+    if (lateral.norm() <= 1.0e-6)
+    {
+      return;
+    }
+
+    for (double sign : {1.0, -1.0})
+    {
+      std::vector<Eigen::Vector3d> detour_seed = base_point_set;
+      const Eigen::Vector3d detour_axis = sign * lateral;
+      const double detour_scale = std::max(0.0, neural_seed_detour_offset_);
+      const bool shaped = shapePointSetWithNeuralSamples(
+          detour_seed,
+          start_pt,
+          target_pt,
+          detour_axis,
+          detour_scale);
+      const bool prefixed =
+          injectNeuralLaunchPrefix(detour_seed, start_pt, target_pt, detour_axis, detour_scale);
+      if (shaped || prefixed)
+      {
+        append_candidate(detour_seed);
+      }
+    }
   }
 
   bool EGOPlannerManager::reboundReplan(Eigen::Vector3d start_pt, Eigen::Vector3d start_vel,
@@ -216,67 +779,136 @@ namespace ego_planner
       }
     } while (flag_regenerate);
 
-    // 将轨迹变为B样条轨迹
-    Eigen::MatrixXd ctrl_pts, ctrl_pts_temp;
-    UniformBspline::parameterizeToBspline(ts, point_set, start_end_derivatives, ctrl_pts);
+    std::vector<std::vector<Eigen::Vector3d>> seed_candidates;
+    buildNeuralSeedCandidates(point_set, start_pt, local_target_pt, seed_candidates);
+    if (seed_candidates.empty())
+    {
+      seed_candidates.push_back(point_set);
+    }
+    RCLCPP_INFO(rclcpp::get_logger("ego_planner"),
+                "reboundReplan prepared %zu seed candidates for this neural-primary attempt.",
+                seed_candidates.size());
 
+    Eigen::MatrixXd ctrl_pts;
     vector<std::pair<int, int>> segments;
-    segments = bspline_optimizer_->initControlPoints(ctrl_pts, true);
-    // 计算时间差并更新时间
-    auto now = rclcpp::Clock().now();
-    t_init = now - t_start;
-    t_start = now;
-
-    /*** STEP 2: OPTIMIZE ***/
     bool flag_step_1_success = false;
     vector<vector<Eigen::Vector3d>> vis_trajs;
+    size_t selected_seed_idx = 0;
+    t_init = rclcpp::Duration(0, 0);
+    t_opt = rclcpp::Duration(0, 0);
 
-    if (pp_.use_distinctive_trajs)
+    for (size_t candidate_idx = 0; candidate_idx < seed_candidates.size() && !flag_step_1_success; ++candidate_idx)
     {
-      // cout << "enter" << endl;
-      std::vector<ControlPoints> trajs = bspline_optimizer_->distinctiveTrajs(segments);
-      cout << "\033[1;33m"
-           << "multi-trajs=" << trajs.size() << "\033[1;0m" << endl;
+      const auto &candidate_point_set = seed_candidates[candidate_idx];
+      auto init_begin = rclcpp::Clock().now();
 
-      double final_cost, min_cost = 999999.0;
-      for (int i = trajs.size() - 1; i >= 0; i--)
+      Eigen::MatrixXd candidate_ctrl_pts;
+      std::vector<Eigen::Vector3d> candidate_derivatives = start_end_derivatives;
+      if (candidate_idx > 0 && candidate_point_set.size() >= 3)
       {
-        if (bspline_optimizer_->BsplineOptimizeTrajRebound(ctrl_pts_temp, final_cost, trajs[i], ts))
+        Eigen::Vector3d launch_dir = candidate_point_set[1] - candidate_point_set[0];
+        if (launch_dir.norm() > 1.0e-6)
         {
+          launch_dir.normalize();
+          const double start_speed =
+              std::clamp(std::max(start_vel.norm(), 0.35 * pp_.max_vel_), 0.2, pp_.max_vel_);
+          Eigen::Vector3d detour_start_vel = start_speed * launch_dir;
+          candidate_derivatives[0] = 0.35 * start_vel + 0.65 * detour_start_vel;
 
-          cout << "traj " << trajs.size() - i << " success." << endl;
-
-          flag_step_1_success = true;
-          if (final_cost < min_cost)
+          Eigen::Vector3d detour_start_acc =
+              2.0 * (candidate_derivatives[0] - start_vel) / std::max(1.0e-3, ts);
+          const double acc_norm = detour_start_acc.norm();
+          if (acc_norm > pp_.max_acc_ && acc_norm > 1.0e-6)
           {
-            min_cost = final_cost;
-            ctrl_pts = ctrl_pts_temp;
+            detour_start_acc *= pp_.max_acc_ / acc_norm;
           }
-
-          // visualization
-          point_set.clear();
-          for (int j = 0; j < ctrl_pts_temp.cols(); j++)
-          {
-            point_set.push_back(ctrl_pts_temp.col(j));
-          }
-          vis_trajs.push_back(point_set);
-        }
-        else
-        {
-          cout << "traj " << trajs.size() - i << " failed." << endl;
+          candidate_derivatives[2] = 0.5 * start_acc + 0.5 * detour_start_acc;
         }
       }
 
-      t_opt = rclcpp::Clock().now() - t_start;
+      UniformBspline::parameterizeToBspline(ts, candidate_point_set, candidate_derivatives, candidate_ctrl_pts);
+      RCLCPP_INFO(rclcpp::get_logger("ego_planner"),
+                  "reboundReplan seed[%zu/%zu] parameterized %ld control points. poly_init=%d random=%d",
+                  candidate_idx + 1,
+                  seed_candidates.size(),
+                  static_cast<long>(candidate_ctrl_pts.cols()),
+                  flag_polyInit,
+                  flag_randomPolyTraj);
 
-      visualization_->displayMultiInitPathList(vis_trajs, 0.2);
+      std::vector<std::pair<int, int>> candidate_segments =
+          bspline_optimizer_->initControlPoints(candidate_ctrl_pts, true);
+      RCLCPP_INFO(rclcpp::get_logger("ego_planner"),
+                  "reboundReplan seed[%zu/%zu] initControlPoints finished. segment_count=%zu",
+                  candidate_idx + 1,
+                  seed_candidates.size(),
+                  candidate_segments.size());
+      t_init = t_init + (rclcpp::Clock().now() - init_begin);
+
+      auto opt_begin = rclcpp::Clock().now();
+      bool candidate_success = false;
+      std::vector<std::vector<Eigen::Vector3d>> candidate_vis_trajs;
+      if (pp_.use_distinctive_trajs)
+      {
+        std::vector<ControlPoints> trajs = bspline_optimizer_->distinctiveTrajs(candidate_segments);
+        cout << "\033[1;33m"
+             << "seed[" << candidate_idx + 1 << "] multi-trajs=" << trajs.size() << "\033[1;0m" << endl;
+
+        double final_cost, min_cost = 999999.0;
+        Eigen::MatrixXd candidate_ctrl_pts_temp;
+        for (int i = trajs.size() - 1; i >= 0; i--)
+        {
+          if (bspline_optimizer_->BsplineOptimizeTrajRebound(candidate_ctrl_pts_temp, final_cost, trajs[i], ts))
+          {
+            cout << "seed[" << candidate_idx + 1 << "] traj " << trajs.size() - i << " success." << endl;
+            candidate_success = true;
+            if (final_cost < min_cost)
+            {
+              min_cost = final_cost;
+              candidate_ctrl_pts = candidate_ctrl_pts_temp;
+            }
+
+            std::vector<Eigen::Vector3d> vis_points;
+            vis_points.reserve(candidate_ctrl_pts_temp.cols());
+            for (int j = 0; j < candidate_ctrl_pts_temp.cols(); j++)
+            {
+              vis_points.push_back(candidate_ctrl_pts_temp.col(j));
+            }
+            candidate_vis_trajs.push_back(vis_points);
+          }
+          else
+          {
+            cout << "seed[" << candidate_idx + 1 << "] traj " << trajs.size() - i << " failed." << endl;
+          }
+        }
+      }
+      else
+      {
+        candidate_success = bspline_optimizer_->BsplineOptimizeTrajRebound(candidate_ctrl_pts, ts);
+        visualization_->displayInitPathList(candidate_point_set, 0.2, 0);
+      }
+      t_opt = t_opt + (rclcpp::Clock().now() - opt_begin);
+
+      if (candidate_success)
+      {
+        flag_step_1_success = true;
+        selected_seed_idx = candidate_idx;
+        point_set = candidate_point_set;
+        ctrl_pts = candidate_ctrl_pts;
+        segments = candidate_segments;
+        vis_trajs = candidate_vis_trajs;
+      }
+      else
+      {
+        RCLCPP_WARN(rclcpp::get_logger("ego_planner"),
+                    "reboundReplan seed[%zu/%zu] failed, trying next neural-aware seed if available.",
+                    candidate_idx + 1,
+                    seed_candidates.size());
+      }
     }
-    else
+
+    if (pp_.use_distinctive_trajs)
     {
-      flag_step_1_success = bspline_optimizer_->BsplineOptimizeTrajRebound(ctrl_pts, ts);
-      t_opt = rclcpp::Clock().now() - t_start;
-      // static int vis_id = 0;
-      visualization_->displayInitPathList(point_set, 0.2, 0);
+      visualization_->displayMultiInitPathList(vis_trajs, 0.2);
     }
 
     cout << "plan_success=" << flag_step_1_success << endl;
@@ -285,6 +917,14 @@ namespace ego_planner
       visualization_->displayOptimalList(ctrl_pts, 0);
       continous_failures_count_++;
       return false;
+    }
+
+    if (seed_candidates.size() > 1)
+    {
+      RCLCPP_INFO(rclcpp::get_logger("ego_planner"),
+                  "reboundReplan accepted neural-aware seed[%zu/%zu].",
+                  selected_seed_idx + 1,
+                  seed_candidates.size());
     }
 
     t_start = rclcpp::Clock().now();

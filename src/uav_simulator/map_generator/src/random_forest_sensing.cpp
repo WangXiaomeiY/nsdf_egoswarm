@@ -9,6 +9,8 @@
 #include <sensor_msgs/msg/point_cloud2.hpp>
 
 #include <math.h>
+#include <cinttypes>
+#include <cstdint>
 #include <iostream>
 #include <Eigen/Eigen>
 #include <random>
@@ -23,8 +25,7 @@ vector<int> pointIdxRadiusSearch;
 vector<float> pointRadiusSquaredDistance;
 
 random_device rd;
-// default_random_engine eng(4);
-default_random_engine eng(rd()); 
+std::mt19937 eng{0};
 uniform_real_distribution<double> rand_x;
 uniform_real_distribution<double> rand_y;
 uniform_real_distribution<double> rand_w;
@@ -62,19 +63,50 @@ pcl::PointCloud<pcl::PointXYZ> cloudMap;
 sensor_msgs::msg::PointCloud2 localMap_pcd;
 pcl::PointCloud<pcl::PointXYZ> clicked_cloud_;
 
+template <typename T>
+std::uniform_real_distribution<T> makeUniformDistribution(T a, T b)
+{
+  if (a <= b)
+  {
+    return std::uniform_real_distribution<T>(a, b);
+  }
+  return std::uniform_real_distribution<T>(b, a);
+}
+
+std::uint64_t computeCloudSignature(const pcl::PointCloud<pcl::PointXYZ> &cloud)
+{
+  std::uint64_t hash = 1469598103934665603ull;
+  constexpr std::uint64_t kPrime = 1099511628211ull;
+  for (const auto &pt : cloud.points)
+  {
+    const std::int64_t qx = static_cast<std::int64_t>(std::llround(pt.x * 1000.0));
+    const std::int64_t qy = static_cast<std::int64_t>(std::llround(pt.y * 1000.0));
+    const std::int64_t qz = static_cast<std::int64_t>(std::llround(pt.z * 1000.0));
+    hash ^= static_cast<std::uint64_t>(qx);
+    hash *= kPrime;
+    hash ^= static_cast<std::uint64_t>(qy);
+    hash *= kPrime;
+    hash ^= static_cast<std::uint64_t>(qz);
+    hash *= kPrime;
+  }
+  return hash;
+}
+
 // 随机地图生成
 void RandomMapGenerate() {
     pcl::PointXYZ pt_random;
 
-  rand_x = uniform_real_distribution<double>(_x_l, _x_h);
-  rand_y = uniform_real_distribution<double>(_y_l, _y_h);
-  rand_w = uniform_real_distribution<double>(_w_l, _w_h);
-  rand_h = uniform_real_distribution<double>(_h_l, _h_h);
+  cloudMap.clear();
 
-  rand_radius_ = uniform_real_distribution<double>(radius_l_, radius_h_);
-  rand_radius2_ = uniform_real_distribution<double>(radius_l_, 1.2);
-  rand_theta_ = uniform_real_distribution<double>(-theta_, theta_);
-  rand_z_ = uniform_real_distribution<double>(z_l_, z_h_);
+  rand_x = makeUniformDistribution<double>(_x_l, _x_h);
+  rand_y = makeUniformDistribution<double>(_y_l, _y_h);
+  rand_w = makeUniformDistribution<double>(_w_l, _w_h);
+  rand_h = makeUniformDistribution<double>(_h_l, _h_h);
+
+  rand_radius_ = makeUniformDistribution<double>(radius_l_, radius_h_);
+  rand_radius2_ = makeUniformDistribution<double>(radius_l_, 1.2);
+  rand_theta_ = makeUniformDistribution<double>(-theta_, theta_);
+  rand_z_ = makeUniformDistribution<double>(z_l_, z_h_);
 
   // generate polar obs
   for (int i = 0; i < _obs_num; i++) {
@@ -150,6 +182,11 @@ void RandomMapGenerate() {
   cloudMap.is_dense = true;
 
   RCLCPP_WARN(rclcpp::get_logger("RandomMapGenerate"), "Finished generate random map"); 
+  RCLCPP_INFO(
+      rclcpp::get_logger("RandomMapGenerate"),
+      "map_signature=%" PRIu64 " points=%zu",
+      computeCloudSignature(cloudMap),
+      cloudMap.points.size());
 
   kdtreeLocalMap.setInputCloud(cloudMap.makeShared());
 
@@ -162,18 +199,19 @@ void RandomMapGenerate() {
 void RandomMapGenerateCylinder() {
     pcl::PointXYZ pt_random;
 
+  cloudMap.clear();
   vector<Eigen::Vector2d> obs_position;
 
-  rand_x = uniform_real_distribution<double>(_x_l, _x_h);
-  rand_y = uniform_real_distribution<double>(_y_l, _y_h);
-  rand_w = uniform_real_distribution<double>(_w_l, _w_h);
-  rand_h = uniform_real_distribution<double>(_h_l, _h_h);
-  rand_inf = uniform_real_distribution<double>(0.5, 1.5);
+  rand_x = makeUniformDistribution<double>(_x_l, _x_h);
+  rand_y = makeUniformDistribution<double>(_y_l, _y_h);
+  rand_w = makeUniformDistribution<double>(_w_l, _w_h);
+  rand_h = makeUniformDistribution<double>(_h_l, _h_h);
+  rand_inf = makeUniformDistribution<double>(0.5, 1.5);
 
-  rand_radius_ = uniform_real_distribution<double>(radius_l_, radius_h_);
-  rand_radius2_ = uniform_real_distribution<double>(radius_l_, 1.2);
-  rand_theta_ = uniform_real_distribution<double>(-theta_, theta_);
-  rand_z_ = uniform_real_distribution<double>(z_l_, z_h_);
+  rand_radius_ = makeUniformDistribution<double>(radius_l_, radius_h_);
+  rand_radius2_ = makeUniformDistribution<double>(radius_l_, 1.2);
+  rand_theta_ = makeUniformDistribution<double>(-theta_, theta_);
+  rand_z_ = makeUniformDistribution<double>(z_l_, z_h_);
 
   // generate polar obs
   // 生成柱形
@@ -272,6 +310,11 @@ void RandomMapGenerateCylinder() {
   cloudMap.is_dense = true;
 
   RCLCPP_WARN(rclcpp::get_logger("RandomMapGenerateCylinder"), "Finished generate random map "); 
+  RCLCPP_INFO(
+      rclcpp::get_logger("RandomMapGenerateCylinder"),
+      "map_signature=%" PRIu64 " points=%zu",
+      computeCloudSignature(cloudMap),
+      cloudMap.points.size());
 
   // 将cloudmap转换为一个基于kd tree的点云地图
   kdtreeLocalMap.setInputCloud(cloudMap.makeShared());
@@ -419,6 +462,7 @@ int main(int argc, char **argv)
     node->declare_parameter("ObstacleShape/upper_rad", 0.8);
     node->declare_parameter("ObstacleShape/lower_hei", 3.0);
     node->declare_parameter("ObstacleShape/upper_hei", 7.0);
+    node->declare_parameter("ObstacleShape/seed", -1);
 
     node->declare_parameter("ObstacleShape/radius_l", 7.0);
     node->declare_parameter("ObstacleShape/radius_h", 7.0);
@@ -443,6 +487,8 @@ int main(int argc, char **argv)
     node->get_parameter("ObstacleShape/upper_rad", _w_h);
     node->get_parameter("ObstacleShape/lower_hei", _h_l);
     node->get_parameter("ObstacleShape/upper_hei", _h_h);
+    int configured_seed = -1;
+    node->get_parameter("ObstacleShape/seed", configured_seed);
 
     node->get_parameter("ObstacleShape/radius_l", radius_l_);
     node->get_parameter("ObstacleShape/radius_h", radius_h_);
@@ -464,10 +510,10 @@ int main(int argc, char **argv)
 
     rclcpp::sleep_for(std::chrono::milliseconds(500));
 
-    // 初始化随机数生成器
-    unsigned int seed = rd();
-    // unsigned int seed = 2433201515;
-    std::cout << "seed=" << seed << std::endl;
+    // Prefer the configured seed so launch-level sweeps are actually reproducible.
+    unsigned int seed = configured_seed >= 0 ? static_cast<unsigned int>(configured_seed) : rd();
+    const char *seed_source = configured_seed >= 0 ? "parameter" : "random_device";
+    RCLCPP_INFO(node->get_logger(), "random_forest seed=%u source=%s", seed, seed_source);
     eng.seed(seed);
 
     // 生成随机地图

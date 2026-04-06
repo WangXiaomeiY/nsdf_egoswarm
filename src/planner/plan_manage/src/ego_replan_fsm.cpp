@@ -1,5 +1,10 @@
 
 #include <ego_planner/ego_replan_fsm.h>
+#include <cmath>
+#include <chrono>
+#include <limits>
+#include <unordered_map>
+#include <set>
 
 namespace ego_planner
 {
@@ -13,6 +18,7 @@ namespace ego_planner
     have_target_ = false;
     have_odom_ = false;
     have_recv_pre_agent_ = false;
+    neural_primary_waiting_for_seed_samples_ = false;
 
     node_->declare_parameter("fsm/flight_type", -1);
     node_->declare_parameter("fsm/thresh_replan_time", -1.0);
@@ -22,6 +28,35 @@ namespace ego_planner
     node_->declare_parameter("fsm/emergency_time", 1.0);
     node_->declare_parameter("fsm/realworld_experiment", false);
     node_->declare_parameter("fsm/fail_safe", true);
+    node_->declare_parameter("fsm/use_neural_safety_guard", false);
+    node_->declare_parameter("fsm/use_neural_optimizer_guidance", false);
+    node_->declare_parameter("fsm/use_neural_primary", false);
+    node_->declare_parameter("fsm/publish_classic_field_samples", true);
+    node_->declare_parameter("fsm/use_neural_query_shadow", false);
+    node_->declare_parameter("fsm/use_neural_direct_query_guidance", false);
+    node_->declare_parameter("fsm/use_classic_shadow_as_neural_oracle", false);
+    node_->declare_parameter("fsm/neural_safety_cost_threshold", 0.1);
+    node_->declare_parameter("fsm/neural_safety_timeout", 0.5);
+    node_->declare_parameter("fsm/neural_safety_replan_cooldown", 0.5);
+    node_->declare_parameter("fsm/neural_optimizer_guidance_timeout", 0.5);
+    node_->declare_parameter("fsm/neural_primary_timeout", 0.5);
+    node_->declare_parameter("fsm/neural_query_shadow_timeout", 0.2);
+    node_->declare_parameter("fsm/neural_query_shadow_refresh_interval", 0.12);
+    node_->declare_parameter("fsm/neural_primary_snapshot_grace", 0.25);
+    node_->declare_parameter("fsm/neural_direct_query_safe_margin", 0.28);
+    node_->declare_parameter("fsm/neural_direct_query_weight_scale", 0.35);
+    node_->declare_parameter("fsm/neural_direct_query_min_penalty", 1.0e-2);
+    node_->declare_parameter("fsm/neural_direct_query_sample_dt", 0.05);
+    node_->declare_parameter("fsm/neural_direct_query_max_samples", 8);
+    node_->declare_parameter("fsm/neural_direct_query_max_query_points", 48);
+    node_->declare_parameter("fsm/neural_direct_query_envelope_radius", 0.35);
+    node_->declare_parameter("fsm/neural_min_support", 0.5);
+    node_->declare_parameter("fsm/neural_max_low_support_ratio", 0.35);
+    node_->declare_parameter("fsm/neural_hover_clearance", 0.2);
+    node_->declare_parameter("fsm/neural_support_gate_clearance", 0.45);
+    node_->declare_parameter("fsm/neural_support_uncertainty_penalty", 0.10);
+    node_->declare_parameter("fsm/neural_support_uncertainty_gain", 6.0);
+    node_->declare_parameter("fsm/neural_max_consecutive_plan_failures", 20);
 
     node_->get_parameter("fsm/flight_type", target_type_);
     node_->get_parameter("fsm/thresh_replan_time", replan_thresh_);
@@ -31,6 +66,35 @@ namespace ego_planner
     node_->get_parameter("fsm/emergency_time", emergency_time_);
     node_->get_parameter("fsm/realworld_experiment", flag_realworld_experiment_);
     node_->get_parameter("fsm/fail_safe", enable_fail_safe_);
+    node_->get_parameter("fsm/use_neural_safety_guard", use_neural_safety_guard_);
+    node_->get_parameter("fsm/use_neural_optimizer_guidance", use_neural_optimizer_guidance_);
+    node_->get_parameter("fsm/use_neural_primary", use_neural_primary_);
+    node_->get_parameter("fsm/publish_classic_field_samples", publish_classic_field_samples_);
+    node_->get_parameter("fsm/use_neural_query_shadow", use_neural_query_shadow_);
+    node_->get_parameter("fsm/use_neural_direct_query_guidance", use_neural_direct_query_guidance_);
+    node_->get_parameter("fsm/use_classic_shadow_as_neural_oracle", use_classic_shadow_as_neural_oracle_);
+    node_->get_parameter("fsm/neural_safety_cost_threshold", neural_safety_cost_threshold_);
+    node_->get_parameter("fsm/neural_safety_timeout", neural_safety_timeout_);
+    node_->get_parameter("fsm/neural_safety_replan_cooldown", neural_safety_replan_cooldown_);
+    node_->get_parameter("fsm/neural_optimizer_guidance_timeout", neural_optimizer_guidance_timeout_);
+    node_->get_parameter("fsm/neural_primary_timeout", neural_primary_timeout_);
+    node_->get_parameter("fsm/neural_query_shadow_timeout", neural_query_shadow_timeout_);
+    node_->get_parameter("fsm/neural_query_shadow_refresh_interval", neural_query_shadow_refresh_interval_);
+    node_->get_parameter("fsm/neural_primary_snapshot_grace", neural_primary_snapshot_grace_);
+    node_->get_parameter("fsm/neural_direct_query_safe_margin", neural_direct_query_safe_margin_);
+    node_->get_parameter("fsm/neural_direct_query_weight_scale", neural_direct_query_weight_scale_);
+    node_->get_parameter("fsm/neural_direct_query_min_penalty", neural_direct_query_min_penalty_);
+    node_->get_parameter("fsm/neural_direct_query_sample_dt", neural_direct_query_sample_dt_);
+    node_->get_parameter("fsm/neural_direct_query_max_samples", neural_direct_query_max_samples_);
+    node_->get_parameter("fsm/neural_direct_query_max_query_points", neural_direct_query_max_query_points_);
+    node_->get_parameter("fsm/neural_direct_query_envelope_radius", neural_direct_query_envelope_radius_);
+    node_->get_parameter("fsm/neural_min_support", neural_min_support_);
+    node_->get_parameter("fsm/neural_max_low_support_ratio", neural_max_low_support_ratio_);
+    node_->get_parameter("fsm/neural_hover_clearance", neural_hover_clearance_);
+    node_->get_parameter("fsm/neural_support_gate_clearance", neural_support_gate_clearance_);
+    node_->get_parameter("fsm/neural_support_uncertainty_penalty", neural_support_uncertainty_penalty_);
+    node_->get_parameter("fsm/neural_support_uncertainty_gain", neural_support_uncertainty_gain_);
+    node_->get_parameter("fsm/neural_max_consecutive_plan_failures", neural_max_consecutive_plan_failures_);
 
     have_trigger_ = !flag_realworld_experiment_;
 
@@ -109,8 +173,78 @@ namespace ego_planner
           this->BroadcastBsplineCallback(msg);
         });
 
+    if (use_neural_safety_guard_)
+    {
+      neural_cost_sub_ = node_->create_subscription<std_msgs::msg::Float32>(
+          "learning/neural_obstacle_cost",
+          10,
+          [this](const std::shared_ptr<const std_msgs::msg::Float32> &msg)
+          {
+            this->neuralCostCallback(msg);
+          });
+      RCLCPP_INFO(node_->get_logger(),
+                  "Neural safety guard enabled. threshold=%.4f timeout=%.3f cooldown=%.3f",
+                  neural_safety_cost_threshold_, neural_safety_timeout_, neural_safety_replan_cooldown_);
+    }
+
+    if (use_neural_optimizer_guidance_)
+    {
+      neural_field_samples_sub_ = node_->create_subscription<std_msgs::msg::Float32MultiArray>(
+          "learning/neural_field_samples",
+          10,
+          [this](const std::shared_ptr<const std_msgs::msg::Float32MultiArray> &msg)
+          {
+            this->neuralFieldSamplesCallback(msg);
+          });
+      RCLCPP_INFO(node_->get_logger(),
+                  "Neural optimizer guidance enabled. sample_timeout=%.3f",
+                  neural_optimizer_guidance_timeout_);
+    }
+
+    if (use_neural_query_shadow_ || use_neural_direct_query_guidance_ || use_neural_primary_)
+    {
+      if (!use_classic_shadow_as_neural_oracle_)
+      {
+        neural_query_shadow_client_ =
+            node_->create_client<learning_frontend::srv::BatchDistanceFieldQuery>("learning/query_distance_field");
+      }
+      if (use_neural_query_shadow_)
+      {
+        RCLCPP_INFO(node_->get_logger(),
+                    "Neural query shadow enabled. timeout=%.3f",
+                    neural_query_shadow_timeout_);
+      }
+      if (use_neural_direct_query_guidance_)
+      {
+        RCLCPP_INFO(node_->get_logger(),
+                    "Neural direct-query guidance enabled. timeout=%.3f safe_margin=%.3f weight_scale=%.3f min_penalty=%.4f sample_dt=%.3f max_samples=%d max_query_points=%d envelope_radius=%.3f",
+                    neural_query_shadow_timeout_,
+                    neural_direct_query_safe_margin_,
+                    neural_direct_query_weight_scale_,
+                    neural_direct_query_min_penalty_,
+                    neural_direct_query_sample_dt_,
+                    neural_direct_query_max_samples_,
+                    neural_direct_query_max_query_points_,
+                    neural_direct_query_envelope_radius_);
+      }
+      if (use_neural_primary_)
+      {
+      RCLCPP_INFO(node_->get_logger(),
+                    "Neural-primary obstacle oracle enabled. timeout=%.3f refresh=%.3f grace=%.3f min_support=%.3f max_low_support_ratio=%.3f hover_clearance=%.3f support_gate_clearance=%.3f source=%s",
+                    neural_primary_timeout_,
+                    neural_query_shadow_refresh_interval_,
+                    neural_primary_snapshot_grace_,
+                    neural_min_support_,
+                    neural_max_low_support_ratio_,
+                    neural_hover_clearance_,
+                    neural_support_gate_clearance_,
+                    use_classic_shadow_as_neural_oracle_ ? "classic_shadow" : "neural_monitor");
+      }
+    }
+
     bspline_pub_ = node_->create_publisher<traj_utils::msg::Bspline>("planning/bspline", 10);
     data_disp_pub_ = node_->create_publisher<traj_utils::msg::DataDisp>("planning/data_display", 100);
+    classic_field_samples_pub_ = node_->create_publisher<std_msgs::msg::Float32MultiArray>("learning/classic_field_samples", 10);
 
     if (target_type_ == TARGET_TYPE::MANUAL_TARGET)
     {
@@ -264,6 +398,1258 @@ namespace ego_planner
     odom_orient_.z() = msg->pose.pose.orientation.z;
 
     have_odom_ = true;
+  }
+
+  void EGOReplanFSM::neuralCostCallback(const std::shared_ptr<const std_msgs::msg::Float32> &msg)
+  {
+    latest_neural_cost_ = msg->data;
+    latest_neural_cost_stamp_ = rclcpp::Clock().now();
+    have_neural_cost_ = true;
+  }
+
+  void EGOReplanFSM::neuralFieldSamplesCallback(const std::shared_ptr<const std_msgs::msg::Float32MultiArray> &msg)
+  {
+    constexpr size_t LEGACY_FIELD_SAMPLE_WIDTH = 8;
+    constexpr size_t INDEXED_FIELD_SAMPLE_WIDTH = 9;
+    size_t field_sample_width = 0;
+    if (msg->data.size() % INDEXED_FIELD_SAMPLE_WIDTH == 0)
+    {
+      field_sample_width = INDEXED_FIELD_SAMPLE_WIDTH;
+    }
+    else if (msg->data.size() % LEGACY_FIELD_SAMPLE_WIDTH == 0)
+    {
+      field_sample_width = LEGACY_FIELD_SAMPLE_WIDTH;
+    }
+    if (field_sample_width == 0)
+    {
+      RCLCPP_WARN(node_->get_logger(),
+                  "Ignore malformed neural field samples. data_size=%zu",
+                  msg->data.size());
+      return;
+    }
+
+    std::vector<Eigen::Vector3d> query_points;
+    std::vector<Eigen::Vector3d> clearance_gradients;
+    std::vector<double> clearances;
+    std::vector<double> supports;
+    std::vector<double> penalties;
+    std::vector<int> control_point_indices;
+    size_t sample_count = msg->data.size() / field_sample_width;
+    query_points.reserve(sample_count);
+    clearance_gradients.reserve(sample_count);
+    clearances.reserve(sample_count);
+    supports.reserve(sample_count);
+    penalties.reserve(sample_count);
+    control_point_indices.reserve(sample_count);
+
+    for (size_t i = 0; i < sample_count; ++i)
+    {
+      size_t offset = i * field_sample_width;
+      Eigen::Vector3d query_point(msg->data[offset + 0], msg->data[offset + 1], msg->data[offset + 2]);
+      Eigen::Vector3d clearance_gradient(msg->data[offset + 3], msg->data[offset + 4], msg->data[offset + 5]);
+      double clearance = msg->data[offset + 6];
+      double penalty = msg->data[offset + 7];
+      int control_point_index = -1;
+      if (field_sample_width == INDEXED_FIELD_SAMPLE_WIDTH)
+      {
+        control_point_index = static_cast<int>(std::lround(msg->data[offset + 8]));
+      }
+
+      if (!query_point.allFinite() || !clearance_gradient.allFinite())
+      {
+        continue;
+      }
+      if (!std::isfinite(clearance) || !std::isfinite(penalty))
+      {
+        continue;
+      }
+
+      query_points.push_back(query_point);
+      clearance_gradients.push_back(clearance_gradient);
+      clearances.push_back(clearance);
+      supports.push_back(1.0);
+      penalties.push_back(penalty);
+      control_point_indices.push_back(control_point_index);
+    }
+
+    if (query_points.empty())
+    {
+      latest_monitor_guidance_points_.clear();
+      latest_monitor_guidance_gradients_.clear();
+      latest_monitor_guidance_clearances_.clear();
+      latest_monitor_guidance_supports_.clear();
+      latest_monitor_guidance_penalties_.clear();
+      latest_monitor_guidance_control_point_indices_.clear();
+      planner_manager_->clearNeuralObstacleSamples();
+      have_neural_field_samples_ = false;
+      return;
+    }
+
+    latest_monitor_guidance_points_ = query_points;
+    latest_monitor_guidance_gradients_ = clearance_gradients;
+    latest_monitor_guidance_clearances_ = clearances;
+    latest_monitor_guidance_supports_ = supports;
+    latest_monitor_guidance_penalties_ = penalties;
+    latest_monitor_guidance_control_point_indices_ = control_point_indices;
+    planner_manager_->setNeuralObstacleSamples(
+        query_points,
+        clearance_gradients,
+        clearances,
+        supports,
+        penalties,
+        control_point_indices);
+    latest_neural_field_samples_stamp_ = rclcpp::Clock().now();
+    have_neural_field_samples_ = true;
+    size_t indexed_sample_count = 0;
+    for (int control_point_index : control_point_indices)
+    {
+      if (control_point_index >= 0)
+      {
+        ++indexed_sample_count;
+      }
+    }
+    RCLCPP_INFO_THROTTLE(node_->get_logger(),
+                         *node_->get_clock(),
+                         2000,
+                         "Received %zu neural field samples for optimizer guidance (%zu indexed).",
+                         query_points.size(),
+                         indexed_sample_count);
+  }
+
+  void EGOReplanFSM::compareMonitorAndClassicGuidance(
+      const std::vector<Eigen::Vector3d> &classic_query_points,
+      const std::vector<Eigen::Vector3d> &classic_clearance_gradients,
+      const std::vector<int> &classic_control_point_indices)
+  {
+    if (latest_monitor_guidance_points_.empty() ||
+        latest_monitor_guidance_gradients_.empty() ||
+        latest_monitor_guidance_control_point_indices_.empty() ||
+        classic_query_points.empty() ||
+        classic_clearance_gradients.empty() ||
+        classic_control_point_indices.empty())
+    {
+      return;
+    }
+
+    const rclcpp::Time now = rclcpp::Clock().now();
+    if ((now - latest_neural_field_samples_stamp_).seconds() > neural_optimizer_guidance_timeout_)
+    {
+      return;
+    }
+
+    std::unordered_map<int, size_t> classic_by_index;
+    for (size_t i = 0; i < classic_control_point_indices.size(); ++i)
+    {
+      if (classic_control_point_indices[i] >= 0)
+      {
+        classic_by_index[classic_control_point_indices[i]] = i;
+      }
+    }
+
+    size_t matches = 0;
+    size_t aligned_count = 0;
+    size_t opposite_count = 0;
+    double cosine_sum = 0.0;
+    double abs_cosine_sum = 0.0;
+
+    for (size_t i = 0; i < latest_monitor_guidance_points_.size(); ++i)
+    {
+      const Eigen::Vector3d &neural_direction = latest_monitor_guidance_gradients_[i];
+      if (!neural_direction.allFinite() || neural_direction.norm() <= 1.0e-6)
+      {
+        continue;
+      }
+
+      size_t classic_idx = std::numeric_limits<size_t>::max();
+      const int control_point_index = i < latest_monitor_guidance_control_point_indices_.size()
+                                          ? latest_monitor_guidance_control_point_indices_[i]
+                                          : -1;
+      if (control_point_index >= 0)
+      {
+        auto it = classic_by_index.find(control_point_index);
+        if (it != classic_by_index.end())
+        {
+          classic_idx = it->second;
+        }
+      }
+      if (classic_idx == std::numeric_limits<size_t>::max())
+      {
+        double best_dist = std::numeric_limits<double>::infinity();
+        for (size_t j = 0; j < classic_query_points.size(); ++j)
+        {
+          const double dist = (latest_monitor_guidance_points_[i] - classic_query_points[j]).norm();
+          if (dist < best_dist)
+          {
+            best_dist = dist;
+            classic_idx = j;
+          }
+        }
+        if (best_dist > 0.45)
+        {
+          continue;
+        }
+      }
+
+      const Eigen::Vector3d &classic_direction = classic_clearance_gradients[classic_idx];
+      if (!classic_direction.allFinite() || classic_direction.norm() <= 1.0e-6)
+      {
+        continue;
+      }
+
+      const double cosine =
+          std::clamp(neural_direction.normalized().dot(classic_direction.normalized()), -1.0, 1.0);
+      ++matches;
+      cosine_sum += cosine;
+      abs_cosine_sum += std::abs(cosine);
+      if (cosine > 0.5)
+      {
+        ++aligned_count;
+      }
+      if (cosine < 0.0)
+      {
+        ++opposite_count;
+      }
+    }
+
+    if (matches == 0)
+    {
+      return;
+    }
+
+    ++guidance_direction_compare_events_;
+    guidance_direction_compare_total_matches_ += matches;
+    guidance_direction_compare_aligned_count_ += aligned_count;
+    guidance_direction_compare_opposite_count_ += opposite_count;
+    guidance_direction_compare_sum_cosine_ += cosine_sum;
+    guidance_direction_compare_sum_abs_cosine_ += abs_cosine_sum;
+
+    const double event_mean_cosine = cosine_sum / static_cast<double>(matches);
+    const double running_mean_cosine =
+        guidance_direction_compare_sum_cosine_ / static_cast<double>(guidance_direction_compare_total_matches_);
+    const double running_opposite_ratio =
+        static_cast<double>(guidance_direction_compare_opposite_count_) /
+        static_cast<double>(guidance_direction_compare_total_matches_);
+    const double running_aligned_ratio =
+        static_cast<double>(guidance_direction_compare_aligned_count_) /
+        static_cast<double>(guidance_direction_compare_total_matches_);
+
+    RCLCPP_INFO(node_->get_logger(),
+                "Neural/classic guidance compare: event=%zu matches=%zu event_mean_cos=%.3f running_mean_cos=%.3f aligned_ratio=%.3f opposite_ratio=%.3f",
+                guidance_direction_compare_events_,
+                matches,
+                event_mean_cosine,
+                running_mean_cosine,
+                running_aligned_ratio,
+                running_opposite_ratio);
+  }
+
+  void EGOReplanFSM::publishClassicFieldSamples()
+  {
+    if (!classic_field_samples_pub_)
+    {
+      return;
+    }
+
+    std::vector<Eigen::Vector3d> query_points;
+    std::vector<Eigen::Vector3d> clearance_gradients;
+    std::vector<double> clearances;
+    std::vector<double> penalties;
+    std::vector<int> control_point_indices;
+    planner_manager_->getClassicalFieldSamples(
+        query_points,
+        clearance_gradients,
+        clearances,
+        penalties,
+        control_point_indices);
+
+    std_msgs::msg::Float32MultiArray msg;
+    const size_t sample_count = std::min(
+        std::min(query_points.size(), clearance_gradients.size()),
+        std::min(clearances.size(), std::min(penalties.size(), control_point_indices.size())));
+    msg.data.reserve(sample_count * 9);
+    for (size_t i = 0; i < sample_count; ++i)
+    {
+      const auto &query_point = query_points[i];
+      const auto &gradient = clearance_gradients[i];
+      if (!query_point.allFinite() || !gradient.allFinite())
+      {
+        continue;
+      }
+      msg.data.push_back(static_cast<float>(query_point.x()));
+      msg.data.push_back(static_cast<float>(query_point.y()));
+      msg.data.push_back(static_cast<float>(query_point.z()));
+      msg.data.push_back(static_cast<float>(gradient.x()));
+      msg.data.push_back(static_cast<float>(gradient.y()));
+      msg.data.push_back(static_cast<float>(gradient.z()));
+      msg.data.push_back(static_cast<float>(clearances[i]));
+      msg.data.push_back(static_cast<float>(penalties[i]));
+      msg.data.push_back(static_cast<float>(control_point_indices[i]));
+    }
+    classic_field_samples_pub_->publish(msg);
+    compareMonitorAndClassicGuidance(query_points, clearance_gradients, control_point_indices);
+  }
+
+  void EGOReplanFSM::publishClassicFieldSamplesForQueryPoints(
+      const std::vector<Eigen::Vector3d> &query_points,
+      const std::vector<int> &control_point_indices)
+  {
+    if (!classic_field_samples_pub_ || !planner_manager_ || query_points.empty())
+    {
+      return;
+    }
+
+    std::vector<Eigen::Vector3d> clearance_gradients;
+    std::vector<double> clearances;
+    std::vector<double> supports;
+    planner_manager_->evaluateClassicalFieldAtQueryPoints(
+        query_points,
+        clearance_gradients,
+        clearances,
+        supports);
+
+    const size_t sample_count = std::min(
+        std::min(query_points.size(), clearance_gradients.size()),
+        std::min(clearances.size(), supports.size()));
+    if (sample_count == 0)
+    {
+      return;
+    }
+
+    const double reference_clearance = std::max(0.0, planner_manager_->getObstacleClearance());
+    std_msgs::msg::Float32MultiArray msg;
+    msg.data.reserve(sample_count * 9);
+    for (size_t i = 0; i < sample_count; ++i)
+    {
+      const auto &query_point = query_points[i];
+      const auto &gradient = clearance_gradients[i];
+      const double clearance = clearances[i];
+      const double support = supports[i];
+      if (!query_point.allFinite() || !gradient.allFinite() ||
+          !std::isfinite(clearance) || !std::isfinite(support) || support <= 0.0)
+      {
+        continue;
+      }
+
+      const double slack = std::max(0.0, reference_clearance - clearance);
+      const double penalty = slack * slack;
+      const int control_point_index =
+          i < control_point_indices.size() ? control_point_indices[i] : -1;
+      msg.data.push_back(static_cast<float>(query_point.x()));
+      msg.data.push_back(static_cast<float>(query_point.y()));
+      msg.data.push_back(static_cast<float>(query_point.z()));
+      msg.data.push_back(static_cast<float>(gradient.x()));
+      msg.data.push_back(static_cast<float>(gradient.y()));
+      msg.data.push_back(static_cast<float>(gradient.z()));
+      msg.data.push_back(static_cast<float>(clearance));
+      msg.data.push_back(static_cast<float>(penalty));
+      msg.data.push_back(static_cast<float>(control_point_index));
+    }
+
+    if (!msg.data.empty())
+    {
+      classic_field_samples_pub_->publish(msg);
+    }
+  }
+
+  void EGOReplanFSM::clearDirectQueryGuidanceCache()
+  {
+    direct_query_guidance_points_.clear();
+    direct_query_guidance_gradients_.clear();
+    direct_query_guidance_clearances_.clear();
+    direct_query_guidance_supports_.clear();
+    direct_query_guidance_penalties_.clear();
+    direct_query_guidance_control_point_indices_.clear();
+    have_direct_query_guidance_ = false;
+    latest_direct_query_guidance_traj_id_ = -1;
+  }
+
+  bool EGOReplanFSM::cacheDirectQueryGuidanceSamples(
+      const learning_frontend::srv::BatchDistanceFieldQuery::Response &response,
+      const std::vector<Eigen::Vector3d> &query_points,
+      const std::vector<int> &control_point_indices,
+      int traj_id,
+      const std::string &source_tag)
+  {
+    if (response.distances.size() != query_points.size() ||
+        response.distances.size() != control_point_indices.size() ||
+        response.distances.size() != response.gradients_world.size())
+    {
+      RCLCPP_WARN(node_->get_logger(),
+                  "Direct-query response size mismatch for %s traj_id=%d. distances=%zu query_points=%zu control_point_indices=%zu gradients=%zu",
+                  source_tag.c_str(),
+                  traj_id,
+                  response.distances.size(),
+                  query_points.size(),
+                  control_point_indices.size(),
+                  response.gradients_world.size());
+      return false;
+    }
+
+    struct DirectGuidanceCandidate
+    {
+      Eigen::Vector3d query_point;
+      Eigen::Vector3d gradient;
+      double clearance;
+      double support;
+      double penalty;
+      int control_point_index;
+    };
+
+    std::vector<DirectGuidanceCandidate> candidates;
+    candidates.reserve(response.distances.size());
+    double max_penalty = 0.0;
+    double min_clearance = std::numeric_limits<double>::infinity();
+    double min_support = 1.0;
+    double mean_support = 0.0;
+    size_t low_support_count = 0;
+    size_t valid_stats_count = 0;
+
+    if (!response.latent.empty() && response.observation_source != "classic_shadow")
+    {
+      latest_direct_query_latent_.assign(response.latent.begin(), response.latent.end());
+      latest_direct_query_context_position_ = odom_pos_;
+      latest_direct_query_context_orientation_ = odom_orient_;
+      latest_direct_query_context_stamp_ = rclcpp::Clock().now();
+      latest_direct_query_context_traj_id_ = traj_id;
+      have_direct_query_context_ = true;
+    }
+    else if (response.observation_source == "classic_shadow")
+    {
+      latest_direct_query_latent_.clear();
+      latest_direct_query_context_traj_id_ = -1;
+      have_direct_query_context_ = false;
+    }
+
+    for (size_t i = 0; i < response.distances.size(); ++i)
+    {
+      const double clearance = response.distances[i];
+      const double support =
+          i < response.supports.size() && std::isfinite(response.supports[i]) ? response.supports[i] : 0.0;
+      const auto &gradient_msg = response.gradients_world[i];
+      if (!std::isfinite(clearance) ||
+          !std::isfinite(support) ||
+          !std::isfinite(gradient_msg.x) ||
+          !std::isfinite(gradient_msg.y) ||
+          !std::isfinite(gradient_msg.z))
+      {
+        continue;
+      }
+
+      min_clearance = std::min(min_clearance, clearance);
+      min_support = std::min(min_support, support);
+      mean_support += support;
+      if (support < neural_min_support_)
+      {
+        ++low_support_count;
+      }
+      ++valid_stats_count;
+
+      if (!use_classic_shadow_as_neural_oracle_ && support < neural_min_support_)
+      {
+        continue;
+      }
+
+      Eigen::Vector3d gradient(gradient_msg.x, gradient_msg.y, gradient_msg.z);
+      double gradient_norm = gradient.norm();
+      if (gradient_norm <= 1.0e-6)
+      {
+        continue;
+      }
+
+      double slack = std::max(0.0, neural_direct_query_safe_margin_ - clearance);
+      double penalty = slack * slack;
+      max_penalty = std::max(max_penalty, penalty);
+      if (!use_neural_primary_ && penalty < neural_direct_query_min_penalty_)
+      {
+        continue;
+      }
+
+      candidates.push_back(
+          {query_points[i],
+           gradient / gradient_norm,
+           clearance,
+           support,
+           penalty,
+           control_point_indices[i]});
+    }
+
+    if (valid_stats_count == 0)
+    {
+      RCLCPP_WARN(node_->get_logger(),
+                  "Direct-query response for %s traj_id=%d did not contain any finite samples.",
+                  source_tag.c_str(),
+                  traj_id);
+      return false;
+    }
+
+    mean_support /= static_cast<double>(valid_stats_count);
+    const double low_support_ratio =
+        static_cast<double>(low_support_count) / static_cast<double>(valid_stats_count);
+
+    have_direct_query_snapshot_ = true;
+    latest_direct_query_snapshot_stamp_ = rclcpp::Clock().now();
+    latest_direct_query_snapshot_traj_id_ = traj_id;
+    latest_direct_query_snapshot_min_clearance_ = min_clearance;
+    latest_direct_query_snapshot_min_support_ = min_support;
+    latest_direct_query_snapshot_mean_support_ = mean_support;
+    latest_direct_query_snapshot_low_support_ratio_ = low_support_ratio;
+    latest_direct_query_snapshot_sample_count_ = valid_stats_count;
+    latest_direct_query_snapshot_active_sample_count_ = candidates.size();
+    latest_direct_query_snapshot_has_active_samples_ = !candidates.empty();
+
+    clearDirectQueryGuidanceCache();
+    if (candidates.empty())
+    {
+      RCLCPP_INFO_THROTTLE(node_->get_logger(),
+                           *node_->get_clock(),
+                           2000,
+                           "Direct-query snapshot for %s traj_id=%d is valid but has no active obstacle samples. max_penalty=%.4f min_clearance=%.3f mean_support=%.3f low_support_ratio=%.3f",
+                           source_tag.c_str(),
+                           traj_id,
+                           max_penalty,
+                           min_clearance,
+                           mean_support,
+                           low_support_ratio);
+      return true;
+    }
+
+    if (!use_neural_primary_)
+    {
+      std::sort(
+          candidates.begin(),
+          candidates.end(),
+          [](const DirectGuidanceCandidate &lhs, const DirectGuidanceCandidate &rhs)
+          {
+            return lhs.penalty > rhs.penalty;
+          });
+      if (neural_direct_query_max_samples_ > 0 &&
+          candidates.size() > static_cast<size_t>(neural_direct_query_max_samples_))
+      {
+        std::vector<DirectGuidanceCandidate> filtered_candidates;
+        filtered_candidates.reserve(static_cast<size_t>(neural_direct_query_max_samples_));
+        std::set<int> selected_control_point_indices;
+        for (const auto &candidate : candidates)
+        {
+          if (candidate.control_point_index >= 0 &&
+              selected_control_point_indices.count(candidate.control_point_index) > 0)
+          {
+            continue;
+          }
+          filtered_candidates.push_back(candidate);
+          if (candidate.control_point_index >= 0)
+          {
+            selected_control_point_indices.insert(candidate.control_point_index);
+          }
+          if (filtered_candidates.size() >= static_cast<size_t>(neural_direct_query_max_samples_))
+          {
+            break;
+          }
+        }
+        candidates.swap(filtered_candidates);
+      }
+    }
+
+    direct_query_guidance_points_.reserve(candidates.size());
+    direct_query_guidance_gradients_.reserve(candidates.size());
+    direct_query_guidance_clearances_.reserve(candidates.size());
+    direct_query_guidance_supports_.reserve(candidates.size());
+    direct_query_guidance_penalties_.reserve(candidates.size());
+    direct_query_guidance_control_point_indices_.reserve(candidates.size());
+    for (const auto &candidate : candidates)
+    {
+      direct_query_guidance_points_.push_back(candidate.query_point);
+      direct_query_guidance_gradients_.push_back(candidate.gradient);
+      direct_query_guidance_clearances_.push_back(candidate.clearance);
+      direct_query_guidance_supports_.push_back(candidate.support);
+      direct_query_guidance_penalties_.push_back(candidate.penalty);
+      direct_query_guidance_control_point_indices_.push_back(candidate.control_point_index);
+    }
+    latest_direct_query_guidance_stamp_ = rclcpp::Clock().now();
+    latest_direct_query_guidance_traj_id_ = traj_id;
+    have_direct_query_guidance_ = true;
+
+    RCLCPP_INFO_THROTTLE(node_->get_logger(),
+                         *node_->get_clock(),
+                         2000,
+                         "Cached %zu direct-query neural samples from %s traj_id=%d. primary=%d max_penalty=%.4f",
+                         direct_query_guidance_points_.size(),
+                         source_tag.c_str(),
+                         latest_direct_query_guidance_traj_id_,
+                         use_neural_primary_,
+                         max_penalty);
+    return true;
+  }
+
+  void EGOReplanFSM::ingestDistanceFieldQueryResponse(
+      const learning_frontend::srv::BatchDistanceFieldQuery::Response &response,
+      int traj_id,
+      double roundtrip_ms)
+  {
+    double min_clearance = std::numeric_limits<double>::infinity();
+    double mean_clearance = 0.0;
+    double mean_grad_norm = 0.0;
+    double min_support = 1.0;
+    double mean_support = 0.0;
+    size_t low_support_count = 0;
+    for (size_t i = 0; i < response.distances.size(); ++i)
+    {
+      const double clearance = response.distances[i];
+      min_clearance = std::min(min_clearance, clearance);
+      mean_clearance += clearance;
+      const double support =
+          i < response.supports.size() && std::isfinite(response.supports[i]) ? response.supports[i] : 0.0;
+      min_support = std::min(min_support, support);
+      mean_support += support;
+      if (support < neural_min_support_)
+      {
+        ++low_support_count;
+      }
+      const auto &gradient = response.gradients_world[i];
+      mean_grad_norm += std::sqrt(
+          gradient.x * gradient.x + gradient.y * gradient.y + gradient.z * gradient.z);
+    }
+    if (!response.distances.empty())
+    {
+      mean_clearance /= static_cast<double>(response.distances.size());
+      mean_grad_norm /= static_cast<double>(response.distances.size());
+      mean_support /= static_cast<double>(response.distances.size());
+    }
+    else
+    {
+      min_clearance = 0.0;
+      min_support = 0.0;
+    }
+
+    const double low_support_ratio =
+        response.distances.empty() ? 1.0 : static_cast<double>(low_support_count) / static_cast<double>(response.distances.size());
+
+    if (traj_id >= 0)
+    {
+      have_neural_primary_snapshot_ = true;
+      latest_neural_primary_snapshot_stamp_ = rclcpp::Clock().now();
+      latest_neural_primary_snapshot_traj_id_ = traj_id;
+      latest_neural_primary_min_clearance_ = min_clearance;
+      latest_neural_primary_min_support_ = min_support;
+      latest_neural_primary_mean_support_ = mean_support;
+      latest_neural_primary_low_support_ratio_ = low_support_ratio;
+      latest_neural_primary_sample_count_ = response.distances.size();
+    }
+
+    RCLCPP_INFO_THROTTLE(node_->get_logger(),
+                         *node_->get_clock(),
+                         2000,
+                         "Neural shadow query success. traj_id=%d points=%zu obs_source=%s service_latency=%.2fms roundtrip=%.2fms min_clearance=%.3f mean_clearance=%.3f min_support=%.3f mean_support=%.3f low_support_ratio=%.3f mean_grad_norm=%.3f successes=%zu timeouts=%zu failures=%zu",
+                         traj_id,
+                         response.distances.size(),
+                         response.observation_source.c_str(),
+                         static_cast<double>(response.latency_ms),
+                         roundtrip_ms,
+                         min_clearance,
+                         mean_clearance,
+                         min_support,
+                         mean_support,
+                         low_support_ratio,
+                         mean_grad_norm,
+                         neural_query_shadow_success_count_,
+                         neural_query_shadow_timeout_count_,
+                         neural_query_shadow_failure_count_);
+  }
+
+  bool EGOReplanFSM::evaluateClassicShadowAsNeuralOracle(const std::vector<Eigen::Vector3d> &query_points,
+                                                         const std::vector<int> &control_point_indices,
+                                                         int traj_id,
+                                                         const std::string &source_tag)
+  {
+    if (!planner_manager_)
+    {
+      return false;
+    }
+
+    const rclcpp::Time eval_start = rclcpp::Clock().now();
+    std::vector<Eigen::Vector3d> gradients;
+    std::vector<double> clearances;
+    std::vector<double> supports;
+    planner_manager_->evaluateClassicalFieldAtQueryPoints(
+        query_points,
+        gradients,
+        clearances,
+        supports);
+
+    learning_frontend::srv::BatchDistanceFieldQuery::Response response;
+    response.success =
+        gradients.size() == query_points.size() &&
+        clearances.size() == query_points.size() &&
+        supports.size() == query_points.size();
+    response.message = response.success ? "classic_shadow_oracle" : "classic_shadow_size_mismatch";
+    response.observation_source = "classic_shadow";
+    response.latency_ms = static_cast<float>((rclcpp::Clock().now() - eval_start).seconds() * 1000.0);
+
+    if (!response.success)
+    {
+      ++neural_query_shadow_failure_count_;
+      RCLCPP_WARN(node_->get_logger(),
+                  "Classic shadow oracle failed. traj_id=%d query_points=%zu gradients=%zu clearances=%zu supports=%zu failures=%zu",
+                  traj_id,
+                  query_points.size(),
+                  gradients.size(),
+                  clearances.size(),
+                  supports.size(),
+                  neural_query_shadow_failure_count_);
+      return false;
+    }
+
+    response.distances.reserve(query_points.size());
+    response.gradients_world.reserve(query_points.size());
+    response.supports.reserve(query_points.size());
+    for (size_t i = 0; i < query_points.size(); ++i)
+    {
+      response.distances.push_back(static_cast<float>(clearances[i]));
+      geometry_msgs::msg::Vector3 gradient_msg;
+      gradient_msg.x = gradients[i].x();
+      gradient_msg.y = gradients[i].y();
+      gradient_msg.z = gradients[i].z();
+      response.gradients_world.push_back(gradient_msg);
+      response.supports.push_back(static_cast<float>(supports[i]));
+    }
+
+    ++neural_query_shadow_request_count_;
+    ++neural_query_shadow_success_count_;
+    if ((use_neural_direct_query_guidance_ || use_neural_primary_) &&
+        response.distances.size() == control_point_indices.size())
+    {
+      cacheDirectQueryGuidanceSamples(
+          response,
+          query_points,
+          control_point_indices,
+          traj_id,
+          source_tag);
+    }
+
+    ingestDistanceFieldQueryResponse(
+        response,
+        traj_id,
+        static_cast<double>(response.latency_ms));
+    return true;
+  }
+
+  bool EGOReplanFSM::requestNeuralPrimarySeedSamples()
+  {
+    if (!use_neural_primary_ || !have_odom_ ||
+        (!use_classic_shadow_as_neural_oracle_ && !neural_query_shadow_client_))
+    {
+      return false;
+    }
+    if (!use_classic_shadow_as_neural_oracle_)
+    {
+      pollNeuralQueryShadow();
+      if (neural_query_shadow_pending_)
+      {
+        return false;
+      }
+    }
+
+    std::vector<Eigen::Vector3d> query_points;
+    std::vector<int> control_point_indices;
+    const Eigen::Vector3d delta = local_target_pt_ - start_pt_;
+    const double line_length = delta.norm();
+    const Eigen::Matrix3d body_rotation = odom_orient_.normalized().toRotationMatrix();
+    Eigen::Vector3d forward = body_rotation.col(0);
+    if (line_length > 1.0e-6)
+    {
+      forward = delta / line_length;
+    }
+    Eigen::Vector3d lateral = forward.cross(Eigen::Vector3d::UnitZ());
+    if (lateral.norm() <= 1.0e-6)
+    {
+      lateral = body_rotation.col(1);
+    }
+    else
+    {
+      lateral.normalize();
+    }
+    Eigen::Vector3d vertical = forward.cross(lateral);
+    if (vertical.norm() <= 1.0e-6)
+    {
+      vertical = body_rotation.col(2);
+    }
+    else
+    {
+      vertical.normalize();
+    }
+
+    const double envelope_radius = std::max(0.0, neural_direct_query_envelope_radius_);
+    const double ctrl_pt_dist = std::max(0.15, planner_manager_->pp_.ctrl_pt_dist);
+    const double anchor_spacing = std::max(0.18, ctrl_pt_dist);
+    const int max_query_points =
+        neural_direct_query_max_query_points_ > 0 ? neural_direct_query_max_query_points_ : 64;
+    query_points.reserve(static_cast<size_t>(max_query_points));
+    control_point_indices.reserve(static_cast<size_t>(max_query_points));
+
+    auto estimate_control_point_index = [&](double distance_along_forward)
+    {
+      if (ctrl_pt_dist <= 1.0e-6)
+      {
+        return -1;
+      }
+      return std::max(0, static_cast<int>(std::lround(std::max(0.0, distance_along_forward) / ctrl_pt_dist)));
+    };
+
+    auto append_query_point = [&](const Eigen::Vector3d &point, int control_point_index)
+    {
+      if (query_points.size() >= static_cast<size_t>(max_query_points))
+      {
+        return false;
+      }
+      for (size_t i = 0; i < query_points.size(); ++i)
+      {
+        if ((query_points[i] - point).norm() < 0.06)
+        {
+          if (control_point_indices[i] < 0 && control_point_index >= 0)
+          {
+            control_point_indices[i] = control_point_index;
+          }
+          return false;
+        }
+      }
+      query_points.push_back(point);
+      control_point_indices.push_back(control_point_index);
+      return true;
+    };
+
+    auto append_cross_section = [&](const Eigen::Vector3d &anchor_point,
+                                    int control_point_index,
+                                    double radius_scale,
+                                    bool include_vertical)
+    {
+      append_query_point(anchor_point, control_point_index);
+      const double radius = radius_scale * envelope_radius;
+      if (radius > 1.0e-3)
+      {
+        append_query_point(anchor_point + radius * lateral, control_point_index);
+        append_query_point(anchor_point - radius * lateral, control_point_index);
+        if (include_vertical)
+        {
+          append_query_point(anchor_point + radius * vertical, control_point_index);
+          append_query_point(anchor_point - radius * vertical, control_point_index);
+        }
+      }
+    };
+
+    const int launch_control_points =
+        std::max(4, static_cast<int>(std::ceil(std::max(0.9, 2.5 * ctrl_pt_dist) / ctrl_pt_dist)));
+    int launch_query_count = 0;
+    for (int cp_idx = 0; cp_idx < launch_control_points; ++cp_idx)
+    {
+      const double distance_along = std::min(line_length, static_cast<double>(cp_idx) * ctrl_pt_dist);
+      const Eigen::Vector3d anchor_point = start_pt_ + distance_along * forward;
+      append_cross_section(anchor_point, cp_idx, cp_idx <= 1 ? 1.0 : 0.75, true);
+      ++launch_query_count;
+
+      if (cp_idx < 2)
+      {
+        const double mid_distance = std::min(line_length, (static_cast<double>(cp_idx) + 0.5) * ctrl_pt_dist);
+        const Eigen::Vector3d mid_anchor = start_pt_ + mid_distance * forward;
+        append_cross_section(mid_anchor, cp_idx, 0.55, false);
+      }
+      if (query_points.size() >= static_cast<size_t>(max_query_points))
+      {
+        break;
+      }
+    }
+
+    const double launch_horizon = std::min(line_length, static_cast<double>(launch_control_points) * ctrl_pt_dist);
+    int corridor_anchor_count = 0;
+    for (double distance_along = launch_horizon; distance_along <= line_length + 1.0e-6; distance_along += anchor_spacing)
+    {
+      const Eigen::Vector3d anchor_point = start_pt_ + std::min(distance_along, line_length) * forward;
+      const int cp_idx = estimate_control_point_index(distance_along);
+      const bool keep_cross_section =
+          envelope_radius > 1.0e-3 &&
+          query_points.size() + 4 <= static_cast<size_t>(max_query_points) &&
+          corridor_anchor_count < 2;
+      append_cross_section(anchor_point, cp_idx, keep_cross_section ? 0.7 : 0.0, keep_cross_section);
+      ++corridor_anchor_count;
+      if (query_points.size() >= static_cast<size_t>(max_query_points))
+      {
+        break;
+      }
+    }
+
+    append_cross_section(local_target_pt_, estimate_control_point_index(line_length), 0.0, false);
+
+    if (query_points.empty())
+    {
+      return false;
+    }
+
+    if (publish_classic_field_samples_)
+    {
+      publishClassicFieldSamplesForQueryPoints(query_points, control_point_indices);
+    }
+
+    if (use_classic_shadow_as_neural_oracle_)
+    {
+      return evaluateClassicShadowAsNeuralOracle(
+          query_points,
+          control_point_indices,
+          -1,
+          "classic_shadow_seed");
+    }
+
+    if (!neural_query_shadow_client_->service_is_ready())
+    {
+      RCLCPP_WARN_THROTTLE(node_->get_logger(),
+                           *node_->get_clock(),
+                           1000,
+                           "Neural-primary seed query waiting for query_distance_field service.");
+      return false;
+    }
+
+    auto request = std::make_shared<learning_frontend::srv::BatchDistanceFieldQuery::Request>();
+    request->query_points_world.reserve(query_points.size());
+    for (const auto &query_point : query_points)
+    {
+      geometry_msgs::msg::Point point_msg;
+      point_msg.x = query_point.x();
+      point_msg.y = query_point.y();
+      point_msg.z = query_point.z();
+      request->query_points_world.push_back(point_msg);
+    }
+
+    neural_query_shadow_pending_ = true;
+    neural_query_shadow_request_time_ = rclcpp::Clock().now();
+    neural_query_shadow_pending_points_ = request->query_points_world.size();
+    neural_query_shadow_pending_traj_id_ = -1;
+    neural_query_shadow_pending_query_points_ = query_points;
+    neural_query_shadow_pending_control_point_indices_ = control_point_indices;
+    neural_query_shadow_future_ = neural_query_shadow_client_->async_send_request(request);
+    ++neural_query_shadow_request_count_;
+
+    RCLCPP_INFO_THROTTLE(node_->get_logger(),
+                         *node_->get_clock(),
+                         1000,
+                         "Dispatched neural-primary seed query. points=%zu launch_cp=%d requests=%zu",
+                         neural_query_shadow_pending_points_,
+                         launch_query_count,
+                         neural_query_shadow_request_count_);
+    return true;
+  }
+
+  void EGOReplanFSM::pollNeuralQueryShadow()
+  {
+    if (use_classic_shadow_as_neural_oracle_)
+    {
+      return;
+    }
+
+    if (!(use_neural_query_shadow_ || use_neural_direct_query_guidance_ || use_neural_primary_) || !neural_query_shadow_pending_)
+    {
+      return;
+    }
+
+    rclcpp::Time now = rclcpp::Clock().now();
+    if ((now - neural_query_shadow_request_time_).seconds() > neural_query_shadow_timeout_)
+    {
+      if (neural_query_shadow_future_.has_value())
+      {
+        neural_query_shadow_client_->remove_pending_request(*neural_query_shadow_future_);
+      }
+      neural_query_shadow_pending_ = false;
+      neural_query_shadow_future_.reset();
+      neural_query_shadow_pending_query_points_.clear();
+      neural_query_shadow_pending_control_point_indices_.clear();
+      ++neural_query_shadow_timeout_count_;
+      RCLCPP_WARN(node_->get_logger(),
+                  "Neural shadow query timed out. traj_id=%d points=%zu timeout=%.3fs successes=%zu timeouts=%zu failures=%zu",
+                  neural_query_shadow_pending_traj_id_,
+                  neural_query_shadow_pending_points_,
+                  neural_query_shadow_timeout_,
+                  neural_query_shadow_success_count_,
+                  neural_query_shadow_timeout_count_,
+                  neural_query_shadow_failure_count_);
+      return;
+    }
+
+    if (!neural_query_shadow_future_.has_value() ||
+        neural_query_shadow_future_->future.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+    {
+      return;
+    }
+
+    auto response = neural_query_shadow_future_->future.get();
+    neural_query_shadow_pending_ = false;
+    neural_query_shadow_future_.reset();
+    double roundtrip_ms = (rclcpp::Clock().now() - neural_query_shadow_request_time_).seconds() * 1000.0;
+
+    if (!response)
+    {
+      ++neural_query_shadow_failure_count_;
+      neural_query_shadow_pending_query_points_.clear();
+      neural_query_shadow_pending_control_point_indices_.clear();
+      RCLCPP_WARN(node_->get_logger(),
+                  "Neural shadow query returned an empty response. traj_id=%d failures=%zu",
+                  neural_query_shadow_pending_traj_id_,
+                  neural_query_shadow_failure_count_);
+      return;
+    }
+
+    if (!response->success)
+    {
+      ++neural_query_shadow_failure_count_;
+      neural_query_shadow_pending_query_points_.clear();
+      neural_query_shadow_pending_control_point_indices_.clear();
+      RCLCPP_WARN(node_->get_logger(),
+                  "Neural shadow query failed. traj_id=%d message=%s failures=%zu",
+                  neural_query_shadow_pending_traj_id_,
+                  response->message.c_str(),
+                  neural_query_shadow_failure_count_);
+      return;
+    }
+
+    if (response->distances.size() != response->gradients_world.size())
+    {
+      ++neural_query_shadow_failure_count_;
+      neural_query_shadow_pending_query_points_.clear();
+      neural_query_shadow_pending_control_point_indices_.clear();
+      RCLCPP_WARN(node_->get_logger(),
+                  "Neural shadow query size mismatch. traj_id=%d distances=%zu gradients=%zu failures=%zu",
+                  neural_query_shadow_pending_traj_id_,
+                  response->distances.size(),
+                  response->gradients_world.size(),
+                  neural_query_shadow_failure_count_);
+      return;
+    }
+
+    if ((use_neural_direct_query_guidance_ || use_neural_primary_) &&
+        response->distances.size() == neural_query_shadow_pending_query_points_.size() &&
+        response->distances.size() == neural_query_shadow_pending_control_point_indices_.size())
+    {
+      cacheDirectQueryGuidanceSamples(
+          *response,
+          neural_query_shadow_pending_query_points_,
+          neural_query_shadow_pending_control_point_indices_,
+          neural_query_shadow_pending_traj_id_,
+          "shadow_query");
+    }
+
+    ++neural_query_shadow_success_count_;
+    const int traj_id = neural_query_shadow_pending_traj_id_;
+    neural_query_shadow_pending_query_points_.clear();
+    neural_query_shadow_pending_control_point_indices_.clear();
+    ingestDistanceFieldQueryResponse(*response, traj_id, roundtrip_ms);
+  }
+
+  void EGOReplanFSM::dispatchNeuralQueryShadow(LocalTrajData &traj_data)
+  {
+    if (!(use_neural_query_shadow_ || use_neural_direct_query_guidance_ || use_neural_primary_) ||
+        (!use_classic_shadow_as_neural_oracle_ && !neural_query_shadow_client_))
+    {
+      return;
+    }
+
+    if (!use_classic_shadow_as_neural_oracle_)
+    {
+      pollNeuralQueryShadow();
+      if (neural_query_shadow_pending_)
+      {
+        return;
+      }
+
+      if (!neural_query_shadow_client_->service_is_ready())
+      {
+        RCLCPP_WARN_THROTTLE(node_->get_logger(),
+                             *node_->get_clock(),
+                             3000,
+                             "Neural shadow query service is not ready.");
+        return;
+      }
+    }
+
+    const Eigen::MatrixXd pos_pts = traj_data.position_traj_.getControlPoint();
+    if (pos_pts.cols() <= 0)
+    {
+      return;
+    }
+
+    constexpr int spline_order = 3;
+    int start_idx = 0;
+    int end_idx = static_cast<int>(pos_pts.cols());
+    if (pos_pts.cols() > 2 * spline_order)
+    {
+      start_idx = spline_order;
+      end_idx = static_cast<int>(pos_pts.cols()) - spline_order;
+    }
+    if (end_idx <= start_idx)
+    {
+      return;
+    }
+
+    auto request = std::make_shared<learning_frontend::srv::BatchDistanceFieldQuery::Request>();
+    neural_query_shadow_pending_query_points_.clear();
+    neural_query_shadow_pending_control_point_indices_.clear();
+
+    if (use_neural_direct_query_guidance_ || use_neural_primary_)
+    {
+      const double duration =
+          traj_data.duration_ > 1.0e-6 ? traj_data.duration_ : traj_data.position_traj_.getTimeSum();
+      if (duration <= 1.0e-6)
+      {
+        return;
+      }
+
+      const double sample_dt = std::max(0.02, neural_direct_query_sample_dt_);
+      const double envelope_radius = std::max(0.0, neural_direct_query_envelope_radius_);
+      const int points_per_anchor = envelope_radius > 1.0e-3 ? 5 : 1;
+      int anchor_count = std::max(2, static_cast<int>(std::ceil(duration / sample_dt)) + 1);
+      const size_t query_budget = neural_direct_query_max_query_points_ > 0
+                                      ? static_cast<size_t>(neural_direct_query_max_query_points_)
+                                      : std::numeric_limits<size_t>::max();
+      if (neural_direct_query_max_query_points_ > 0)
+      {
+        int max_anchor_count = std::max(1, neural_direct_query_max_query_points_ / points_per_anchor);
+        anchor_count = std::min(anchor_count, max_anchor_count);
+      }
+
+      const size_t reserved_query_points = static_cast<size_t>(anchor_count * points_per_anchor);
+      request->query_points_world.reserve(reserved_query_points);
+      neural_query_shadow_pending_query_points_.reserve(reserved_query_points);
+      neural_query_shadow_pending_control_point_indices_.reserve(reserved_query_points);
+
+      const Eigen::Matrix3d body_rotation = odom_orient_.normalized().toRotationMatrix();
+      const Eigen::Vector3d fallback_forward = body_rotation.col(0);
+      const Eigen::Vector3d fallback_lateral = body_rotation.col(1);
+      const Eigen::Vector3d fallback_vertical = body_rotation.col(2);
+      const Eigen::Vector3d world_up = Eigen::Vector3d::UnitZ();
+      auto append_query_sample = [&](const Eigen::Vector3d &query_point, const int control_point_index)
+      {
+        if (request->query_points_world.size() >= query_budget)
+        {
+          return;
+        }
+        geometry_msgs::msg::Point point;
+        point.x = query_point.x();
+        point.y = query_point.y();
+        point.z = query_point.z();
+        request->query_points_world.push_back(point);
+        neural_query_shadow_pending_query_points_.push_back(query_point);
+        neural_query_shadow_pending_control_point_indices_.push_back(control_point_index);
+      };
+
+      for (int sample_idx = 0; sample_idx < anchor_count; ++sample_idx)
+      {
+        const double alpha = anchor_count > 1
+                                 ? static_cast<double>(sample_idx) / static_cast<double>(anchor_count - 1)
+                                 : 0.0;
+        const double sample_t = std::min(duration, duration * alpha);
+        const Eigen::Vector3d query_point = traj_data.position_traj_.evaluateDeBoorT(sample_t);
+
+        int nearest_control_point_index = 0;
+        double nearest_control_point_dist = std::numeric_limits<double>::infinity();
+        for (int idx = start_idx; idx < end_idx; ++idx)
+        {
+          const double dist = (query_point - pos_pts.col(idx)).squaredNorm();
+          if (dist < nearest_control_point_dist)
+          {
+            nearest_control_point_dist = dist;
+            nearest_control_point_index = idx - start_idx;
+          }
+        }
+
+        append_query_sample(query_point, nearest_control_point_index);
+        if (envelope_radius <= 1.0e-3)
+        {
+          continue;
+        }
+
+        Eigen::Vector3d tangent = traj_data.velocity_traj_.evaluateDeBoorT(sample_t);
+        if (!tangent.allFinite() || tangent.norm() < 1.0e-3)
+        {
+          const double t_prev = std::max(0.0, sample_t - sample_dt);
+          const double t_next = std::min(duration, sample_t + sample_dt);
+          if (t_next > t_prev + 1.0e-4)
+          {
+            tangent = traj_data.position_traj_.evaluateDeBoorT(t_next) -
+                      traj_data.position_traj_.evaluateDeBoorT(t_prev);
+          }
+        }
+        if (!tangent.allFinite() || tangent.norm() < 1.0e-3)
+        {
+          tangent = fallback_forward;
+        }
+        tangent.normalize();
+
+        Eigen::Vector3d lateral = tangent.cross(world_up);
+        if (!lateral.allFinite() || lateral.norm() < 1.0e-3)
+        {
+          lateral = fallback_lateral;
+        }
+        if (!lateral.allFinite() || lateral.norm() < 1.0e-3)
+        {
+          lateral = Eigen::Vector3d::UnitY();
+        }
+        lateral.normalize();
+
+        Eigen::Vector3d vertical = lateral.cross(tangent);
+        if (!vertical.allFinite() || vertical.norm() < 1.0e-3)
+        {
+          vertical = fallback_vertical;
+        }
+        if (!vertical.allFinite() || vertical.norm() < 1.0e-3)
+        {
+          vertical = Eigen::Vector3d::UnitZ();
+        }
+        vertical.normalize();
+
+        append_query_sample(query_point + lateral * envelope_radius, nearest_control_point_index);
+        append_query_sample(query_point - lateral * envelope_radius, nearest_control_point_index);
+        append_query_sample(query_point + vertical * envelope_radius, nearest_control_point_index);
+        append_query_sample(query_point - vertical * envelope_radius, nearest_control_point_index);
+      }
+    }
+    else
+    {
+      request->query_points_world.reserve(static_cast<size_t>(end_idx - start_idx));
+      neural_query_shadow_pending_query_points_.reserve(static_cast<size_t>(end_idx - start_idx));
+      neural_query_shadow_pending_control_point_indices_.reserve(static_cast<size_t>(end_idx - start_idx));
+      for (int idx = start_idx; idx < end_idx; ++idx)
+      {
+        geometry_msgs::msg::Point point;
+        point.x = pos_pts(0, idx);
+        point.y = pos_pts(1, idx);
+        point.z = pos_pts(2, idx);
+        request->query_points_world.push_back(point);
+        neural_query_shadow_pending_query_points_.emplace_back(point.x, point.y, point.z);
+        neural_query_shadow_pending_control_point_indices_.push_back(idx - start_idx);
+      }
+    }
+
+    if (request->query_points_world.empty())
+    {
+      return;
+    }
+
+    if (use_classic_shadow_as_neural_oracle_)
+    {
+      latest_neural_query_shadow_dispatch_stamp_ = rclcpp::Clock().now();
+      latest_neural_query_shadow_dispatch_traj_id_ = traj_data.traj_id_;
+      evaluateClassicShadowAsNeuralOracle(
+          neural_query_shadow_pending_query_points_,
+          neural_query_shadow_pending_control_point_indices_,
+          traj_data.traj_id_,
+          "classic_shadow_query");
+      neural_query_shadow_pending_query_points_.clear();
+      neural_query_shadow_pending_control_point_indices_.clear();
+      return;
+    }
+
+    neural_query_shadow_future_ = neural_query_shadow_client_->async_send_request(request);
+    neural_query_shadow_request_time_ = rclcpp::Clock().now();
+    latest_neural_query_shadow_dispatch_stamp_ = neural_query_shadow_request_time_;
+    neural_query_shadow_pending_ = true;
+    neural_query_shadow_pending_points_ = request->query_points_world.size();
+    neural_query_shadow_pending_traj_id_ = traj_data.traj_id_;
+    latest_neural_query_shadow_dispatch_traj_id_ = traj_data.traj_id_;
+    ++neural_query_shadow_request_count_;
   }
 
   void EGOReplanFSM::BroadcastBsplineCallback(const std::shared_ptr<const traj_utils::msg::Bspline> &msg)
@@ -464,6 +1850,7 @@ namespace ego_planner
   void EGOReplanFSM::execFSMCallback()
   {
     exec_timer_->cancel(); // To avoid blockage
+    pollNeuralQueryShadow();
 
     static int fsm_num = 0;
     fsm_num++;
@@ -540,7 +1927,24 @@ namespace ego_planner
       }
       else
       {
-        changeFSMExecState(GEN_NEW_TRAJ, "FSM");
+        if (use_neural_primary_ && neural_primary_waiting_for_seed_samples_)
+        {
+          changeFSMExecState(GEN_NEW_TRAJ, "FSM");
+          break;
+        }
+        if (use_neural_primary_ &&
+            timesOfConsecutiveStateCalls().first >= std::max(1, neural_max_consecutive_plan_failures_))
+        {
+          RCLCPP_WARN(node_->get_logger(),
+                      "Neural-primary failed to generate an initial plan %d times in a row. Hovering in place.",
+                      timesOfConsecutiveStateCalls().first);
+          enable_fail_safe_ = false;
+          changeFSMExecState(EMERGENCY_STOP, "NEURAL_PRIMARY");
+        }
+        else
+        {
+          changeFSMExecState(GEN_NEW_TRAJ, "FSM");
+        }
       }
       break;
     }
@@ -555,7 +1959,24 @@ namespace ego_planner
       }
       else
       {
-        changeFSMExecState(REPLAN_TRAJ, "FSM");
+        if (use_neural_primary_ && neural_primary_waiting_for_seed_samples_)
+        {
+          changeFSMExecState(REPLAN_TRAJ, "FSM");
+          break;
+        }
+        if (use_neural_primary_ &&
+            timesOfConsecutiveStateCalls().first >= std::max(1, neural_max_consecutive_plan_failures_))
+        {
+          RCLCPP_WARN(node_->get_logger(),
+                      "Neural-primary replanning failed %d times consecutively. Hovering in place.",
+                      timesOfConsecutiveStateCalls().first);
+          enable_fail_safe_ = false;
+          changeFSMExecState(EMERGENCY_STOP, "NEURAL_PRIMARY");
+        }
+        else
+        {
+          changeFSMExecState(REPLAN_TRAJ, "FSM");
+        }
       }
 
       break;
@@ -701,8 +2122,9 @@ namespace ego_planner
 
     LocalTrajData *info = &planner_manager_->local_data_;
     auto map = planner_manager_->grid_map_;
+    pollNeuralQueryShadow();
     
-    if (exec_state_ == WAIT_TARGET || info->start_time_.seconds() < 1e-5)
+    if (exec_state_ == WAIT_TARGET || exec_state_ == EMERGENCY_STOP || info->start_time_.seconds() < 1e-5)
       return;
 
     /* ---------- check lost of depth ---------- */
@@ -712,6 +2134,175 @@ namespace ego_planner
 
       enable_fail_safe_ = false;
       changeFSMExecState(EMERGENCY_STOP, "SAFETY");
+      return;
+    }
+
+    if (use_neural_primary_ && exec_state_ == EXEC_TRAJ)
+    {
+      const rclcpp::Time now = rclcpp::Clock().now();
+      const bool aligned_snapshot_is_fresh =
+          have_neural_primary_snapshot_ &&
+          (use_classic_shadow_as_neural_oracle_ || latest_neural_primary_snapshot_traj_id_ == info->traj_id_) &&
+          (now - latest_neural_primary_snapshot_stamp_).seconds() <= neural_primary_timeout_;
+      const double aligned_snapshot_age =
+          have_neural_primary_snapshot_ ? (now - latest_neural_primary_snapshot_stamp_).seconds()
+                                        : std::numeric_limits<double>::infinity();
+      const bool active_traj_query_pending =
+          neural_query_shadow_pending_ && neural_query_shadow_pending_traj_id_ == info->traj_id_;
+      const bool recently_dispatched_for_active_traj =
+          latest_neural_query_shadow_dispatch_traj_id_ == info->traj_id_ &&
+          (now - latest_neural_query_shadow_dispatch_stamp_).seconds() <= neural_query_shadow_refresh_interval_;
+      const bool should_refresh_aligned_snapshot =
+          !aligned_snapshot_is_fresh ||
+          aligned_snapshot_age >= neural_query_shadow_refresh_interval_;
+
+      if (should_refresh_aligned_snapshot &&
+          !active_traj_query_pending &&
+          !recently_dispatched_for_active_traj)
+      {
+        dispatchNeuralQueryShadow(*info);
+        pollNeuralQueryShadow();
+      }
+    }
+
+    if (use_neural_safety_guard_ && have_neural_cost_)
+    {
+      rclcpp::Time now = rclcpp::Clock().now();
+      bool cost_is_fresh = (now - latest_neural_cost_stamp_).seconds() <= neural_safety_timeout_;
+      bool cooldown_passed = (now - last_neural_guard_trigger_time_).seconds() >= neural_safety_replan_cooldown_;
+      if (cost_is_fresh && cooldown_passed && latest_neural_cost_ >= neural_safety_cost_threshold_)
+      {
+        last_neural_guard_trigger_time_ = now;
+        RCLCPP_WARN(node_->get_logger(),
+                    "Neural safety guard triggered. neural_cost=%.4f threshold=%.4f",
+                    latest_neural_cost_, neural_safety_cost_threshold_);
+
+        if (planFromCurrentTraj())
+        {
+          changeFSMExecState(EXEC_TRAJ, "NEURAL_SAFETY");
+          publishSwarmTrajs(false);
+        }
+        else
+        {
+          changeFSMExecState(REPLAN_TRAJ, "NEURAL_SAFETY");
+        }
+        return;
+      }
+    }
+
+    if (use_neural_primary_)
+    {
+      const rclcpp::Time now = rclcpp::Clock().now();
+      const bool active_traj_query_pending =
+          neural_query_shadow_pending_ && neural_query_shadow_pending_traj_id_ == info->traj_id_;
+      const bool seed_query_pending =
+          neural_query_shadow_pending_ &&
+          neural_query_shadow_pending_traj_id_ < 0 &&
+          neural_primary_waiting_for_seed_samples_;
+      const bool pending_query_is_within_patience =
+          neural_query_shadow_pending_ &&
+          (now - neural_query_shadow_request_time_).seconds() <=
+              (neural_query_shadow_timeout_ + neural_primary_snapshot_grace_);
+      const bool snapshot_is_fresh =
+          have_neural_primary_snapshot_ &&
+          (use_classic_shadow_as_neural_oracle_ || latest_neural_primary_snapshot_traj_id_ == info->traj_id_) &&
+          (now - latest_neural_primary_snapshot_stamp_).seconds() <= neural_primary_timeout_;
+      const bool direct_snapshot_bootstrap_is_fresh =
+          have_direct_query_snapshot_ &&
+          (now - latest_direct_query_snapshot_stamp_).seconds() <= neural_primary_timeout_;
+      const bool previous_direct_snapshot_is_within_grace =
+          have_direct_query_snapshot_ &&
+          (now - latest_direct_query_snapshot_stamp_).seconds() <=
+              (neural_primary_timeout_ + neural_primary_snapshot_grace_);
+      const bool previous_aligned_snapshot_is_within_grace =
+          have_neural_primary_snapshot_ &&
+          (now - latest_neural_primary_snapshot_stamp_).seconds() <=
+              (neural_primary_timeout_ + neural_primary_snapshot_grace_);
+      if (!snapshot_is_fresh)
+      {
+        if (use_classic_shadow_as_neural_oracle_)
+        {
+          RCLCPP_WARN_THROTTLE(node_->get_logger(),
+                               *node_->get_clock(),
+                               1000,
+                               "Classic-shadow upper-bound safety skipped one cycle due to missing/stale snapshot.");
+          return;
+        }
+        if ((active_traj_query_pending || seed_query_pending) &&
+            (direct_snapshot_bootstrap_is_fresh ||
+             previous_direct_snapshot_is_within_grace ||
+             previous_aligned_snapshot_is_within_grace ||
+             pending_query_is_within_patience))
+        {
+          RCLCPP_WARN_THROTTLE(node_->get_logger(),
+                               *node_->get_clock(),
+                               1000,
+                               seed_query_pending
+                                   ? "Neural-primary safety is waiting for a seed snapshot; a short bootstrap/grace window is active."
+                                   : "Neural-primary safety is waiting for a traj-aligned snapshot; current-traj query is still pending and a short bootstrap/grace window is active.");
+          return;
+        }
+        if (direct_snapshot_bootstrap_is_fresh || previous_direct_snapshot_is_within_grace)
+        {
+          RCLCPP_WARN_THROTTLE(node_->get_logger(),
+                               *node_->get_clock(),
+                               1000,
+                               "Neural-primary safety is waiting for a traj-aligned snapshot; a direct-query bootstrap snapshot is still within the grace window.");
+          return;
+        }
+        RCLCPP_ERROR_THROTTLE(node_->get_logger(),
+                              *node_->get_clock(),
+                              1000,
+                              "Neural-primary safety lost a fresh obstacle snapshot. Switching to EMERGENCY_STOP.");
+        enable_fail_safe_ = false;
+        changeFSMExecState(EMERGENCY_STOP, "NEURAL_PRIMARY");
+        return;
+      }
+
+      const bool low_clearance =
+          latest_neural_primary_min_clearance_ < neural_hover_clearance_;
+      const bool near_support_gate =
+          latest_neural_primary_min_clearance_ < neural_support_gate_clearance_;
+      double support_uncertainty_discount = 0.0;
+      double effective_clearance = latest_neural_primary_min_clearance_;
+      if (!use_classic_shadow_as_neural_oracle_ && near_support_gate)
+      {
+        const double support_deficit =
+            std::max(0.0, neural_min_support_ - latest_neural_primary_mean_support_);
+        const double low_support_ratio_excess =
+            std::max(0.0, latest_neural_primary_low_support_ratio_ - neural_max_low_support_ratio_);
+        const double uncertainty_signal = support_deficit + 0.5 * low_support_ratio_excess;
+        support_uncertainty_discount =
+            neural_support_uncertainty_penalty_ *
+            (1.0 - std::exp(-neural_support_uncertainty_gain_ * uncertainty_signal));
+        effective_clearance -= support_uncertainty_discount;
+      }
+      const bool low_support =
+          !use_classic_shadow_as_neural_oracle_ &&
+          near_support_gate &&
+          effective_clearance < neural_hover_clearance_;
+      if (low_support || low_clearance)
+      {
+        if (!low_support && planFromCurrentTraj())
+        {
+          changeFSMExecState(EXEC_TRAJ, "NEURAL_PRIMARY");
+          publishSwarmTrajs(false);
+        }
+        else
+        {
+          RCLCPP_WARN(node_->get_logger(),
+                      "Neural-primary safety triggered hover. min_clearance=%.3f effective_clearance=%.3f mean_support=%.3f min_support=%.3f low_support_ratio=%.3f discount=%.3f samples=%zu",
+                      latest_neural_primary_min_clearance_,
+                      effective_clearance,
+                      latest_neural_primary_mean_support_,
+                      latest_neural_primary_min_support_,
+                      latest_neural_primary_low_support_ratio_,
+                      support_uncertainty_discount,
+                      latest_neural_primary_sample_count_);
+          changeFSMExecState(EMERGENCY_STOP, "NEURAL_PRIMARY");
+        }
+        return;
+      }
     }
 
     /* ---------- check trajectory ---------- */
@@ -731,7 +2322,10 @@ namespace ego_planner
         break;
 
       bool occ = false;
-      occ |= map->getInflateOccupancy(info->position_traj_.evaluateDeBoorT(t));
+      if (!use_neural_primary_)
+      {
+        occ |= map->getInflateOccupancy(info->position_traj_.evaluateDeBoorT(t));
+      }
 
       for (size_t id = 0; id < planner_manager_->swarm_trajs_buf_.size(); id++)
       {
@@ -784,9 +2378,209 @@ namespace ego_planner
   {
 
     getLocalTarget();
+    const bool request_poly_init = have_new_target_ || flag_use_poly_init;
+    bool use_fresh_neural_guidance = false;
+    std::string neural_guidance_source = "none";
+    rclcpp::Time now = rclcpp::Clock().now();
+    bool direct_snapshot_is_fresh = use_neural_primary_ &&
+                                    have_direct_query_snapshot_ &&
+                                    (now - latest_direct_query_snapshot_stamp_).seconds() <= neural_optimizer_guidance_timeout_;
+    bool direct_context_is_fresh = use_neural_primary_ &&
+                                   have_direct_query_context_ &&
+                                   !latest_direct_query_latent_.empty() &&
+                                   (now - latest_direct_query_context_stamp_).seconds() <= neural_optimizer_guidance_timeout_;
+    bool direct_guidance_is_fresh = (use_neural_direct_query_guidance_ || use_neural_primary_) &&
+                                    have_direct_query_guidance_ &&
+                                    !direct_query_guidance_points_.empty() &&
+                                    (now - latest_direct_query_guidance_stamp_).seconds() <= neural_optimizer_guidance_timeout_;
+    bool topic_guidance_is_fresh = have_neural_field_samples_ &&
+                                   (now - latest_neural_field_samples_stamp_).seconds() <= neural_optimizer_guidance_timeout_;
+
+    if (use_neural_primary_)
+    {
+      if (!direct_snapshot_is_fresh)
+      {
+        requestNeuralPrimarySeedSamples();
+        now = rclcpp::Clock().now();
+        direct_snapshot_is_fresh = have_direct_query_snapshot_ &&
+                                   (now - latest_direct_query_snapshot_stamp_).seconds() <= neural_optimizer_guidance_timeout_;
+        direct_context_is_fresh = have_direct_query_context_ &&
+                                  !latest_direct_query_latent_.empty() &&
+                                  (now - latest_direct_query_context_stamp_).seconds() <= neural_optimizer_guidance_timeout_;
+        direct_guidance_is_fresh = have_direct_query_guidance_ &&
+                                   !direct_query_guidance_points_.empty() &&
+                                   (now - latest_direct_query_guidance_stamp_).seconds() <= neural_optimizer_guidance_timeout_;
+      }
+
+      const bool allow_direct_runtime_only =
+          planner_manager_->usingDirectNeuralObstacleTerm() &&
+          direct_context_is_fresh;
+
+      if (!direct_snapshot_is_fresh && !allow_direct_runtime_only)
+      {
+        planner_manager_->clearNeuralObstacleSamples();
+        neural_primary_waiting_for_seed_samples_ = true;
+        RCLCPP_WARN_THROTTLE(node_->get_logger(),
+                             *node_->get_clock(),
+                             1000,
+                             "Neural-primary rebound replan aborted: no fresh direct-query obstacle samples are available.");
+        have_new_target_ = false;
+        return false;
+      }
+
+      neural_primary_waiting_for_seed_samples_ = false;
+      if (direct_context_is_fresh)
+      {
+        planner_manager_->setDirectNeuralContext(
+            latest_direct_query_latent_,
+            latest_direct_query_context_position_,
+            latest_direct_query_context_orientation_);
+      }
+      else
+      {
+        planner_manager_->clearDirectNeuralContext();
+      }
+      const bool snapshot_support_is_confident =
+          use_classic_shadow_as_neural_oracle_ ||
+          (latest_direct_query_snapshot_mean_support_ >= neural_min_support_ &&
+           latest_direct_query_snapshot_low_support_ratio_ <= neural_max_low_support_ratio_);
+      const bool obstacle_free_snapshot_is_far_enough =
+          latest_direct_query_snapshot_min_clearance_ >= neural_support_gate_clearance_;
+      const bool obstacle_free_snapshot_is_safe =
+          !latest_direct_query_snapshot_has_active_samples_ &&
+          latest_direct_query_snapshot_sample_count_ > 0 &&
+          (snapshot_support_is_confident || obstacle_free_snapshot_is_far_enough) &&
+          latest_direct_query_snapshot_min_clearance_ >= neural_hover_clearance_;
+
+      if (direct_guidance_is_fresh)
+      {
+        RCLCPP_INFO(node_->get_logger(),
+                    "Neural-primary planning attempt starts with %zu direct-query samples.",
+                    direct_query_guidance_points_.size());
+        planner_manager_->setNeuralObstacleSamples(
+            direct_query_guidance_points_,
+            direct_query_guidance_gradients_,
+            direct_query_guidance_clearances_,
+            direct_query_guidance_supports_,
+            direct_query_guidance_penalties_,
+            direct_query_guidance_control_point_indices_,
+            neural_direct_query_weight_scale_);
+        use_fresh_neural_guidance = true;
+        neural_guidance_source = "direct_query";
+      }
+      else if (obstacle_free_snapshot_is_safe)
+      {
+        planner_manager_->clearNeuralObstacleSamples();
+        use_fresh_neural_guidance = true;
+        neural_guidance_source = "direct_query_snapshot";
+        RCLCPP_INFO_THROTTLE(node_->get_logger(),
+                             *node_->get_clock(),
+                             1000,
+                             "Neural-primary planning uses a fresh obstacle-free snapshot. min_clearance=%.3f mean_support=%.3f low_support_ratio=%.3f",
+                             latest_direct_query_snapshot_min_clearance_,
+                             latest_direct_query_snapshot_mean_support_,
+                             latest_direct_query_snapshot_low_support_ratio_);
+      }
+      else
+      {
+        if (allow_direct_runtime_only)
+        {
+          planner_manager_->clearNeuralObstacleSamples();
+          use_fresh_neural_guidance = true;
+          neural_guidance_source = direct_snapshot_is_fresh ? "direct_runtime_only_snapshot" : "direct_runtime_only";
+          RCLCPP_WARN_THROTTLE(node_->get_logger(),
+                               *node_->get_clock(),
+                               1000,
+                               "Neural-primary planning proceeds with direct neural runtime only. snapshot_fresh=%d active_samples=%zu min_clearance=%.3f mean_support=%.3f low_support_ratio=%.3f",
+                               direct_snapshot_is_fresh ? 1 : 0,
+                               latest_direct_query_snapshot_active_sample_count_,
+                               latest_direct_query_snapshot_min_clearance_,
+                               latest_direct_query_snapshot_mean_support_,
+                               latest_direct_query_snapshot_low_support_ratio_);
+        }
+        else
+        {
+          planner_manager_->clearNeuralObstacleSamples();
+          planner_manager_->clearDirectNeuralContext();
+          neural_primary_waiting_for_seed_samples_ = true;
+          RCLCPP_WARN_THROTTLE(node_->get_logger(),
+                               *node_->get_clock(),
+                               1000,
+                               "Neural-primary rebound replan aborted: snapshot is fresh but lacks usable obstacle constraints. active_samples=%zu min_clearance=%.3f mean_support=%.3f low_support_ratio=%.3f",
+                               latest_direct_query_snapshot_active_sample_count_,
+                               latest_direct_query_snapshot_min_clearance_,
+                               latest_direct_query_snapshot_mean_support_,
+                               latest_direct_query_snapshot_low_support_ratio_);
+          have_new_target_ = false;
+          return false;
+        }
+      }
+    }
+
+    if (use_neural_optimizer_guidance_)
+    {
+      if (!use_neural_primary_ && direct_guidance_is_fresh)
+      {
+        planner_manager_->setNeuralObstacleSamples(
+            direct_query_guidance_points_,
+            direct_query_guidance_gradients_,
+            direct_query_guidance_clearances_,
+            direct_query_guidance_supports_,
+            direct_query_guidance_penalties_,
+            direct_query_guidance_control_point_indices_,
+            neural_direct_query_weight_scale_);
+        use_fresh_neural_guidance = true;
+        neural_guidance_source = "direct_query";
+        RCLCPP_INFO_THROTTLE(node_->get_logger(),
+                             *node_->get_clock(),
+                             2000,
+                             "Applying fresh direct-query neural guidance during rebound replan. source_traj_id=%d samples=%zu",
+                             latest_direct_query_guidance_traj_id_,
+                             direct_query_guidance_points_.size());
+      }
+      else if (!use_neural_primary_ && topic_guidance_is_fresh)
+      {
+        use_fresh_neural_guidance = true;
+        neural_guidance_source = "monitor_samples";
+        RCLCPP_INFO_THROTTLE(node_->get_logger(),
+                             *node_->get_clock(),
+                             2000,
+                             "Applying fresh monitor neural guidance during rebound replan.");
+      }
+      else if (!use_neural_primary_)
+      {
+        planner_manager_->clearNeuralObstacleSamples();
+        have_neural_field_samples_ = false;
+        have_direct_query_guidance_ = false;
+      }
+    }
 
     bool plan_and_refine_success =
-        planner_manager_->reboundReplan(start_pt_, start_vel_, start_acc_, local_target_pt_, local_target_vel_, (have_new_target_ || flag_use_poly_init), flag_randomPolyTraj);
+        planner_manager_->reboundReplan(start_pt_, start_vel_, start_acc_, local_target_pt_, local_target_vel_, request_poly_init, flag_randomPolyTraj);
+    if (!plan_and_refine_success && use_fresh_neural_guidance)
+    {
+      planner_manager_->clearNeuralObstacleSamples();
+      planner_manager_->clearDirectNeuralContext();
+      if (neural_guidance_source == "direct_query")
+      {
+        have_direct_query_guidance_ = false;
+      }
+      else
+      {
+        have_neural_field_samples_ = false;
+      }
+      RCLCPP_WARN(node_->get_logger(),
+                  "Neural obstacle attempt failed; source=%s no classical retry will be used.",
+                  neural_guidance_source.c_str());
+    }
+    else if (use_neural_primary_)
+    {
+      planner_manager_->clearDirectNeuralContext();
+    }
+    if (plan_and_refine_success)
+    {
+      neural_primary_waiting_for_seed_samples_ = false;
+    }
     have_new_target_ = false;
 
     cout << "refine_success=" << plan_and_refine_success << endl;
@@ -827,6 +2621,11 @@ namespace ego_planner
 
       /* 3. publish traj for visualization */
       visualization_->displayOptimalList(info->position_traj_.get_control_points(), 0);
+      if (publish_classic_field_samples_)
+      {
+        publishClassicFieldSamples();
+      }
+      dispatchNeuralQueryShadow(*info);
     }
 
     return plan_and_refine_success;

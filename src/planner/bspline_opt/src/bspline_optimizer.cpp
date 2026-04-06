@@ -1,5 +1,126 @@
 #include "bspline_opt/bspline_optimizer.h"
 #include "bspline_opt/gradient_descent_optimizer.h"
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+namespace
+{
+  int findKnotSpan(const Eigen::VectorXd &knot, const int num_ctrl_points, const int degree, const double u)
+  {
+    const int n = num_ctrl_points - 1;
+    if (n < degree)
+    {
+      return degree;
+    }
+
+    if (u >= knot(n + 1))
+    {
+      return n;
+    }
+    if (u <= knot(degree))
+    {
+      return degree;
+    }
+
+    int low = degree;
+    int high = n + 1;
+    int mid = (low + high) / 2;
+    while (u < knot(mid) || u >= knot(mid + 1))
+    {
+      if (u < knot(mid))
+      {
+        high = mid;
+      }
+      else
+      {
+        low = mid;
+      }
+      mid = (low + high) / 2;
+    }
+    return mid;
+  }
+
+  std::vector<double> evaluateNonZeroBasis(const Eigen::VectorXd &knot, const int span, const int degree, const double u)
+  {
+    std::vector<double> basis(static_cast<size_t>(degree + 1), 0.0);
+    std::vector<double> left(static_cast<size_t>(degree + 1), 0.0);
+    std::vector<double> right(static_cast<size_t>(degree + 1), 0.0);
+    basis[0] = 1.0;
+
+    for (int j = 1; j <= degree; ++j)
+    {
+      left[static_cast<size_t>(j)] = u - knot(span + 1 - j);
+      right[static_cast<size_t>(j)] = knot(span + j) - u;
+      double saved = 0.0;
+      for (int r = 0; r < j; ++r)
+      {
+        const double denom = right[static_cast<size_t>(r + 1)] + left[static_cast<size_t>(j - r)];
+        const double temp = denom > 1.0e-9 ? basis[static_cast<size_t>(r)] / denom : 0.0;
+        basis[static_cast<size_t>(r)] = saved + right[static_cast<size_t>(r + 1)] * temp;
+        saved = left[static_cast<size_t>(j - r)] * temp;
+      }
+      basis[static_cast<size_t>(j)] = saved;
+    }
+
+    return basis;
+  }
+
+  double softCapValue(const double value, const double cap)
+  {
+    if (cap <= 1.0e-6)
+    {
+      return value;
+    }
+
+    return cap * std::tanh(value / cap);
+  }
+
+  double softCapSlope(const double value, const double cap)
+  {
+    if (cap <= 1.0e-6)
+    {
+      return 1.0;
+    }
+
+    const double ratio = std::tanh(value / cap);
+    return 1.0 - ratio * ratio;
+  }
+
+  Eigen::Vector3d smoothCapGradient(const Eigen::Vector3d &gradient, const double cap)
+  {
+    if (cap <= 1.0e-6)
+    {
+      return gradient;
+    }
+
+    const double norm = gradient.norm();
+    if (norm <= 1.0e-9)
+    {
+      return gradient;
+    }
+
+    const double capped_norm = cap * std::tanh(norm / cap);
+    return gradient * (capped_norm / norm);
+  }
+
+  double softCapAggregateScale(const double total_weight, const double cap)
+  {
+    if (cap <= 1.0e-6 || total_weight <= 1.0e-9)
+    {
+      return 1.0;
+    }
+
+    const double ratio = total_weight / cap;
+    return ratio <= 1.0e-9 ? 1.0 : std::tanh(ratio) / ratio;
+  }
+
+  double smoothStep01(double value)
+  {
+    value = std::clamp(value, 0.0, 1.0);
+    return value * value * (3.0 - 2.0 * value);
+  }
+} // namespace
 // using namespace std;
 
 namespace ego_planner
@@ -7,11 +128,66 @@ namespace ego_planner
 
   void BsplineOptimizer::setParam(rclcpp::Node::SharedPtr node)
   {
+    if (!neural_field_runtime_)
+    {
+      neural_field_runtime_ = std::make_unique<NeuralFieldRuntime>();
+    }
 
     node->declare_parameter("optimization/lambda_smooth", -1.0);
     node->declare_parameter("optimization/lambda_collision", -1.0);
     node->declare_parameter("optimization/lambda_feasibility", -1.0);
     node->declare_parameter("optimization/lambda_fitness", -1.0);
+    node->declare_parameter("optimization/use_neural_guidance", false);
+    node->declare_parameter("optimization/use_neural_obstacle_oracle", false);
+    node->declare_parameter("optimization/use_direct_neural_obstacle_term", false);
+    node->declare_parameter("optimization/use_indexed_neural_guidance", false);
+    node->declare_parameter("optimization/direct_neural_runtime_backend", std::string("none"));
+    node->declare_parameter("optimization/direct_neural_checkpoint_path", std::string(""));
+    node->declare_parameter("optimization/direct_neural_query_dt", 0.08);
+    node->declare_parameter("optimization/direct_neural_max_samples", 48);
+    node->declare_parameter("optimization/direct_neural_time_sample_scale", 1.0);
+    node->declare_parameter("optimization/direct_neural_weight_scale", 0.4);
+    node->declare_parameter("optimization/direct_neural_reliability_penalty", 0.7);
+    node->declare_parameter("optimization/direct_neural_support_target", 0.6);
+    node->declare_parameter("optimization/direct_neural_support_gain", 8.0);
+    node->declare_parameter("optimization/direct_neural_distance_gate", 0.8);
+    node->declare_parameter("optimization/direct_neural_distance_gate_scale", 0.12);
+    node->declare_parameter("optimization/direct_neural_error_soft_cap", 0.3);
+    node->declare_parameter("optimization/direct_neural_gradient_cap", 0.6);
+    node->declare_parameter("optimization/direct_neural_trajectory_smoothing", 0.5);
+    node->declare_parameter("optimization/direct_neural_trajectory_weight_soft_cap", 0.0);
+    node->declare_parameter("optimization/direct_neural_tail_weight_scale", 1.0);
+    node->declare_parameter("optimization/direct_neural_gradient_consistency_target", 0.0);
+    node->declare_parameter("optimization/direct_neural_gradient_consistency_min_scale", 1.0);
+    node->declare_parameter("optimization/direct_neural_lbfgs_step_bound", 0.0);
+    node->declare_parameter("optimization/direct_neural_lbfgs_mem_size", 16);
+    node->declare_parameter("optimization/direct_neural_lbfgs_g_epsilon", 0.01);
+    node->declare_parameter("optimization/direct_neural_lbfgs_f_dec_coeff", 1.0e-4);
+    node->declare_parameter("optimization/direct_neural_lbfgs_curvature_coeff", 0.7);
+    node->declare_parameter("optimization/direct_neural_lbfgs_max_linesearch", 80);
+    node->declare_parameter("optimization/direct_neural_solver_retry_scale", 0.5);
+    node->declare_parameter("optimization/direct_neural_solver_retry_attempts", 0);
+    node->declare_parameter("optimization/direct_neural_warmup_initial_scale", 0.7);
+    node->declare_parameter("optimization/direct_neural_warmup_iterations", 4);
+    node->declare_parameter("optimization/direct_neural_restart_warmup_rounds", 1);
+    node->declare_parameter("optimization/lambda_neural_guidance", 0.03);
+    node->declare_parameter("optimization/indexed_neural_guidance_weight_scale", 0.35);
+    node->declare_parameter("optimization/indexed_guidance_max_alignment_distance", 0.3);
+    node->declare_parameter("optimization/indexed_guidance_min_penalty", 0.03);
+    node->declare_parameter("optimization/indexed_guidance_max_distance_gap", 0.2);
+    node->declare_parameter("optimization/neural_guidance_max_sample_distance", 0.6);
+    node->declare_parameter("optimization/neural_guidance_min_penalty", 1.0e-2);
+    node->declare_parameter("optimization/neural_guidance_penalty_cap", 0.03);
+    node->declare_parameter("optimization/neural_guidance_softness", 0.15);
+    node->declare_parameter("optimization/neural_guidance_query_distance_scale", 0.35);
+    node->declare_parameter("optimization/neural_guidance_max_dist_err", 0.35);
+    node->declare_parameter("optimization/neural_obstacle_min_support", 0.5);
+    node->declare_parameter("optimization/neural_obstacle_clearance", 0.2);
+    node->declare_parameter("optimization/neural_oracle_max_restart_nums", 6);
+    node->declare_parameter("optimization/neural_oracle_precondition_iterations", 5);
+    node->declare_parameter("optimization/neural_oracle_precondition_margin", 0.08);
+    node->declare_parameter("optimization/neural_oracle_precondition_max_step", 0.35);
+    node->declare_parameter("optimization/neural_oracle_neighbor_spread", 0.45);
 
     node->declare_parameter("optimization/dist0", -1.0);
     node->declare_parameter("optimization/swarm_clearance", -1.0);
@@ -24,6 +200,57 @@ namespace ego_planner
     node->get_parameter("optimization/lambda_collision", lambda2_);
     node->get_parameter("optimization/lambda_feasibility", lambda3_);
     node->get_parameter("optimization/lambda_fitness", lambda4_);
+    node->get_parameter("optimization/use_neural_guidance", use_neural_guidance_);
+    node->get_parameter("optimization/use_neural_obstacle_oracle", use_neural_obstacle_oracle_);
+    node->get_parameter("optimization/use_direct_neural_obstacle_term", use_direct_neural_obstacle_term_);
+    node->get_parameter("optimization/use_indexed_neural_guidance", use_indexed_neural_guidance_);
+    node->get_parameter("optimization/direct_neural_runtime_backend", direct_neural_runtime_backend_);
+    node->get_parameter("optimization/direct_neural_checkpoint_path", direct_neural_checkpoint_path_);
+    node->get_parameter("optimization/direct_neural_query_dt", direct_neural_query_dt_);
+    node->get_parameter("optimization/direct_neural_max_samples", direct_neural_max_samples_);
+    node->get_parameter("optimization/direct_neural_time_sample_scale", direct_neural_time_sample_scale_);
+    node->get_parameter("optimization/direct_neural_weight_scale", direct_neural_weight_scale_);
+    node->get_parameter("optimization/direct_neural_reliability_penalty", direct_neural_reliability_penalty_);
+    node->get_parameter("optimization/direct_neural_support_target", direct_neural_support_target_);
+    node->get_parameter("optimization/direct_neural_support_gain", direct_neural_support_gain_);
+    node->get_parameter("optimization/direct_neural_distance_gate", direct_neural_distance_gate_);
+    node->get_parameter("optimization/direct_neural_distance_gate_scale", direct_neural_distance_gate_scale_);
+    node->get_parameter("optimization/direct_neural_error_soft_cap", direct_neural_error_soft_cap_);
+    node->get_parameter("optimization/direct_neural_gradient_cap", direct_neural_gradient_cap_);
+    node->get_parameter("optimization/direct_neural_trajectory_smoothing", direct_neural_trajectory_smoothing_);
+    node->get_parameter("optimization/direct_neural_trajectory_weight_soft_cap", direct_neural_trajectory_weight_soft_cap_);
+    node->get_parameter("optimization/direct_neural_tail_weight_scale", direct_neural_tail_weight_scale_);
+    node->get_parameter("optimization/direct_neural_gradient_consistency_target", direct_neural_gradient_consistency_target_);
+    node->get_parameter("optimization/direct_neural_gradient_consistency_min_scale", direct_neural_gradient_consistency_min_scale_);
+    node->get_parameter("optimization/direct_neural_lbfgs_step_bound", direct_neural_lbfgs_step_bound_);
+    node->get_parameter("optimization/direct_neural_lbfgs_mem_size", direct_neural_lbfgs_mem_size_);
+    node->get_parameter("optimization/direct_neural_lbfgs_g_epsilon", direct_neural_lbfgs_g_epsilon_);
+    node->get_parameter("optimization/direct_neural_lbfgs_f_dec_coeff", direct_neural_lbfgs_f_dec_coeff_);
+    node->get_parameter("optimization/direct_neural_lbfgs_curvature_coeff", direct_neural_lbfgs_curvature_coeff_);
+    node->get_parameter("optimization/direct_neural_lbfgs_max_linesearch", direct_neural_lbfgs_max_linesearch_);
+    node->get_parameter("optimization/direct_neural_solver_retry_scale", direct_neural_solver_retry_scale_);
+    node->get_parameter("optimization/direct_neural_solver_retry_attempts", direct_neural_solver_retry_attempts_);
+    node->get_parameter("optimization/direct_neural_warmup_initial_scale", direct_neural_warmup_initial_scale_);
+    node->get_parameter("optimization/direct_neural_warmup_iterations", direct_neural_warmup_iterations_);
+    node->get_parameter("optimization/direct_neural_restart_warmup_rounds", direct_neural_restart_warmup_rounds_);
+    node->get_parameter("optimization/lambda_neural_guidance", lambda_neural_guidance_);
+    node->get_parameter("optimization/indexed_neural_guidance_weight_scale", indexed_neural_guidance_weight_scale_);
+    node->get_parameter("optimization/indexed_guidance_max_alignment_distance", indexed_guidance_max_alignment_distance_);
+    node->get_parameter("optimization/indexed_guidance_min_penalty", indexed_guidance_min_penalty_);
+    node->get_parameter("optimization/indexed_guidance_max_distance_gap", indexed_guidance_max_distance_gap_);
+    node->get_parameter("optimization/neural_guidance_max_sample_distance", neural_guidance_max_sample_distance_);
+    node->get_parameter("optimization/neural_guidance_min_penalty", neural_guidance_min_penalty_);
+    node->get_parameter("optimization/neural_guidance_penalty_cap", neural_guidance_penalty_cap_);
+    node->get_parameter("optimization/neural_guidance_softness", neural_guidance_softness_);
+    node->get_parameter("optimization/neural_guidance_query_distance_scale", neural_guidance_query_distance_scale_);
+    node->get_parameter("optimization/neural_guidance_max_dist_err", neural_guidance_max_dist_err_);
+    node->get_parameter("optimization/neural_obstacle_min_support", neural_obstacle_min_support_);
+    node->get_parameter("optimization/neural_obstacle_clearance", neural_obstacle_clearance_);
+    node->get_parameter("optimization/neural_oracle_max_restart_nums", neural_oracle_max_restart_nums_);
+    node->get_parameter("optimization/neural_oracle_precondition_iterations", neural_oracle_precondition_iterations_);
+    node->get_parameter("optimization/neural_oracle_precondition_margin", neural_oracle_precondition_margin_);
+    node->get_parameter("optimization/neural_oracle_precondition_max_step", neural_oracle_precondition_max_step_);
+    node->get_parameter("optimization/neural_oracle_neighbor_spread", neural_oracle_neighbor_spread_);
 
     node->get_parameter("optimization/dist0", dist0_);
     node->get_parameter("optimization/swarm_clearance", swarm_clearance_);
@@ -31,6 +258,51 @@ namespace ego_planner
     node->get_parameter("optimization/max_acc", max_acc_);
 
     node->get_parameter("optimization/order", order_);
+
+    const bool direct_runtime_ready = neural_field_runtime_->configure(
+        node,
+        direct_neural_runtime_backend_,
+        direct_neural_checkpoint_path_);
+
+    if (use_direct_neural_obstacle_term_ && !direct_runtime_ready)
+    {
+      RCLCPP_WARN(node->get_logger(),
+                  "Direct neural obstacle term requested but runtime is unavailable (%s). Falling back to sample-based neural obstacle oracle.",
+                  neural_field_runtime_->statusSummary().c_str());
+      use_direct_neural_obstacle_term_ = false;
+    }
+
+    RCLCPP_INFO(node->get_logger(),
+                "BsplineOptimizer neural config: use_oracle=%s use_direct_term=%s runtime_backend=%s runtime_ready=%s query_dt=%.3f max_samples=%d time_sample_scale=%.3f direct_weight=%.3f reliability_penalty=%.3f support_target=%.3f distance_gate=%.3f error_soft_cap=%.3f grad_cap=%.3f traj_smoothing=%.3f traj_weight_soft_cap=%.3f tail_weight_scale=%.3f grad_consistency_target=%.3f grad_consistency_min_scale=%.3f lbfgs_step_bound=%.3f lbfgs_mem_size=%d lbfgs_g_epsilon=%.4f lbfgs_f_dec_coeff=%.6f lbfgs_curv_coeff=%.3f lbfgs_max_linesearch=%d solver_retry_scale=%.3f solver_retry_attempts=%d warmup_initial_scale=%.3f warmup_iters=%d restart_warmup_rounds=%d",
+                use_neural_obstacle_oracle_ ? "true" : "false",
+                use_direct_neural_obstacle_term_ ? "true" : "false",
+                direct_neural_runtime_backend_.c_str(),
+                direct_runtime_ready ? "true" : "false",
+                direct_neural_query_dt_,
+                direct_neural_max_samples_,
+                direct_neural_time_sample_scale_,
+                direct_neural_weight_scale_,
+                direct_neural_reliability_penalty_,
+                direct_neural_support_target_,
+                direct_neural_distance_gate_,
+                direct_neural_error_soft_cap_,
+                direct_neural_gradient_cap_,
+                direct_neural_trajectory_smoothing_,
+                direct_neural_trajectory_weight_soft_cap_,
+                direct_neural_tail_weight_scale_,
+                direct_neural_gradient_consistency_target_,
+                direct_neural_gradient_consistency_min_scale_,
+                direct_neural_lbfgs_step_bound_,
+                direct_neural_lbfgs_mem_size_,
+                direct_neural_lbfgs_g_epsilon_,
+                direct_neural_lbfgs_f_dec_coeff_,
+                direct_neural_lbfgs_curvature_coeff_,
+                direct_neural_lbfgs_max_linesearch_,
+                direct_neural_solver_retry_scale_,
+                direct_neural_solver_retry_attempts_,
+                direct_neural_warmup_initial_scale_,
+                direct_neural_warmup_iterations_,
+                direct_neural_restart_warmup_rounds_);
   }
 
   void BsplineOptimizer::setEnvironment(const GridMap::Ptr &map)
@@ -54,6 +326,498 @@ namespace ego_planner
   void BsplineOptimizer::setSwarmTrajs(SwarmTrajData *swarm_trajs_ptr) { swarm_trajs_ = swarm_trajs_ptr; }
 
   void BsplineOptimizer::setDroneId(const int drone_id) { drone_id_ = drone_id; }
+
+  void BsplineOptimizer::setNeuralObstacleSamples(const std::vector<Eigen::Vector3d> &query_points,
+                                                  const std::vector<Eigen::Vector3d> &clearance_gradients,
+                                                  const std::vector<double> &clearances,
+                                                  const std::vector<double> &supports,
+                                                  const std::vector<double> &penalties,
+                                                  const std::vector<int> &control_point_indices,
+                                                  double weight_scale)
+  {
+    neural_obstacle_samples_.clear();
+    neural_obstacle_constraints_ready_ = false;
+    if (!use_neural_guidance_ && !use_neural_obstacle_oracle_)
+    {
+      return;
+    }
+
+    size_t sample_count = query_points.size();
+    sample_count = std::min(sample_count, clearance_gradients.size());
+    sample_count = std::min(sample_count, clearances.size());
+    sample_count = std::min(sample_count, supports.size());
+    sample_count = std::min(sample_count, penalties.size());
+    sample_count = std::min(sample_count, control_point_indices.size());
+    neural_obstacle_samples_.reserve(sample_count);
+
+    for (size_t i = 0; i < sample_count; ++i)
+    {
+      if (!query_points[i].allFinite() || !clearance_gradients[i].allFinite())
+      {
+        continue;
+      }
+
+      double penalty = penalties[i];
+      double clearance = clearances[i];
+      double support = supports[i];
+      if (!std::isfinite(penalty) || !std::isfinite(clearance) || !std::isfinite(support) ||
+          (!use_neural_obstacle_oracle_ && penalty <= neural_guidance_min_penalty_))
+      {
+        continue;
+      }
+
+      Eigen::Vector3d direction = clearance_gradients[i];
+      double direction_norm = direction.norm();
+      if (direction_norm <= 1.0e-6)
+      {
+        continue;
+      }
+      direction /= direction_norm;
+
+      NeuralObstacleSample sample;
+      sample.query_point = query_points[i];
+      sample.direction = direction;
+      sample.clearance = clearance;
+      sample.support = std::clamp(support, 0.0, 1.0);
+      sample.penalty = penalty;
+      sample.weight_scale = std::max(0.0, weight_scale);
+      sample.boundary_point = sample.query_point - sample.clearance * sample.direction;
+      sample.control_point_index = control_point_indices[i];
+      neural_obstacle_samples_.push_back(sample);
+    }
+
+    neural_obstacle_constraints_ready_ = !neural_obstacle_samples_.empty();
+  }
+
+  void BsplineOptimizer::setDirectNeuralLatent(const std::vector<float> &latent)
+  {
+    if (neural_field_runtime_)
+    {
+      neural_field_runtime_->setLatent(latent);
+    }
+  }
+
+  void BsplineOptimizer::setDirectNeuralContext(const std::vector<float> &latent,
+                                                const Eigen::Vector3d &world_position,
+                                                const Eigen::Quaterniond &world_orientation)
+  {
+    if (!neural_field_runtime_)
+    {
+      return;
+    }
+    setDirectNeuralLatent(latent);
+    if (world_position.allFinite() && world_orientation.coeffs().allFinite() &&
+        world_orientation.norm() > 1.0e-6)
+    {
+      direct_neural_world_position_ = world_position;
+      direct_neural_world_orientation_ = world_orientation.normalized();
+      direct_neural_pose_ready_ = true;
+    }
+    else
+    {
+      direct_neural_pose_ready_ = false;
+    }
+  }
+
+  void BsplineOptimizer::clearDirectNeuralContext()
+  {
+    if (neural_field_runtime_)
+    {
+      neural_field_runtime_->setLatent({});
+    }
+    direct_neural_pose_ready_ = false;
+    direct_neural_world_position_.setZero();
+    direct_neural_world_orientation_ = Eigen::Quaterniond::Identity();
+  }
+
+  void BsplineOptimizer::clearNeuralObstacleSamples()
+  {
+    neural_obstacle_samples_.clear();
+    neural_obstacle_constraints_ready_ = false;
+  }
+
+  const BsplineOptimizer::NeuralObstacleSample *BsplineOptimizer::selectNeuralObstacleSample(
+      const Eigen::Vector3d &ctrl_point,
+      int local_control_point_index) const
+  {
+    if (neural_obstacle_samples_.empty())
+    {
+      return nullptr;
+    }
+
+    const NeuralObstacleSample *best_sample = nullptr;
+    double best_dist = std::numeric_limits<double>::infinity();
+    const double support_threshold = std::clamp(neural_obstacle_min_support_, 0.0, 1.0);
+    const double alignment_distance =
+        use_neural_obstacle_oracle_ ? std::max(indexed_guidance_max_alignment_distance_, neural_guidance_max_sample_distance_)
+                                    : indexed_guidance_max_alignment_distance_;
+
+    const NeuralObstacleSample *aligned_sample = nullptr;
+    if ((use_indexed_neural_guidance_ || use_neural_obstacle_oracle_) && local_control_point_index >= 0)
+    {
+      for (const auto &sample : neural_obstacle_samples_)
+      {
+        if (sample.support < support_threshold ||
+            sample.control_point_index != local_control_point_index)
+        {
+          continue;
+        }
+        if ((ctrl_point - sample.query_point).norm() > alignment_distance)
+        {
+          continue;
+        }
+        aligned_sample = &sample;
+        break;
+      }
+    }
+
+    for (const auto &sample : neural_obstacle_samples_)
+    {
+      if (sample.support < support_threshold)
+      {
+        continue;
+      }
+      double query_distance = (ctrl_point - sample.query_point).norm();
+      if (query_distance > neural_guidance_max_sample_distance_)
+      {
+        continue;
+      }
+      double signed_distance = (ctrl_point - sample.boundary_point).dot(sample.direction);
+      if (signed_distance < best_dist)
+      {
+        best_dist = signed_distance;
+        best_sample = &sample;
+      }
+    }
+
+    if (aligned_sample != nullptr)
+    {
+      if (use_neural_obstacle_oracle_)
+      {
+        return aligned_sample;
+      }
+      double aligned_dist = (ctrl_point - aligned_sample->boundary_point).dot(aligned_sample->direction);
+      if (best_sample == nullptr || aligned_dist <= best_dist + indexed_guidance_max_distance_gap_)
+      {
+        best_sample = aligned_sample;
+      }
+    }
+
+    return best_sample;
+  }
+
+  bool BsplineOptimizer::assignNeuralObstacleConstraints(
+      const Eigen::MatrixXd &points,
+      std::vector<std::pair<int, int>> *violating_segments)
+  {
+    neural_obstacle_constraints_ready_ = false;
+    if (cps_.size <= 0)
+    {
+      return false;
+    }
+
+    for (int i = 0; i < cps_.size; ++i)
+    {
+      cps_.base_point[i].clear();
+      cps_.direction[i].clear();
+      cps_.flag_temp[i] = false;
+    }
+
+    if (neural_obstacle_samples_.empty())
+    {
+      return true;
+    }
+
+    if (violating_segments != nullptr)
+    {
+      violating_segments->clear();
+    }
+
+    const int end_idx = std::min<int>(points.cols(), cps_.size) - order_;
+    bool have_any_constraint = false;
+    bool segment_open = false;
+    int segment_start = -1;
+    for (int i = order_; i < end_idx; ++i)
+    {
+      const NeuralObstacleSample *sample = selectNeuralObstacleSample(points.col(i), i - order_);
+      if (sample == nullptr)
+      {
+        if (segment_open && violating_segments != nullptr)
+        {
+          violating_segments->push_back(std::make_pair(segment_start, i - 1));
+          segment_open = false;
+        }
+        continue;
+      }
+
+      cps_.base_point[i].push_back(sample->boundary_point);
+      cps_.direction[i].push_back(sample->direction);
+      have_any_constraint = true;
+
+      const double signed_distance = (points.col(i) - sample->boundary_point).dot(sample->direction);
+      const bool violating = signed_distance < cps_.clearance;
+      cps_.flag_temp[i] = violating;
+      if (violating && !segment_open)
+      {
+        segment_start = i;
+        segment_open = true;
+      }
+      else if (!violating && segment_open && violating_segments != nullptr)
+      {
+        violating_segments->push_back(std::make_pair(segment_start, i - 1));
+        segment_open = false;
+      }
+    }
+
+    if (segment_open && violating_segments != nullptr)
+    {
+      violating_segments->push_back(std::make_pair(segment_start, end_idx - 1));
+    }
+
+    neural_obstacle_constraints_ready_ = have_any_constraint;
+    return have_any_constraint;
+  }
+
+  bool BsplineOptimizer::preconditionNeuralTrajectory(Eigen::MatrixXd &points)
+  {
+    if (!use_neural_obstacle_oracle_ || neural_obstacle_samples_.empty())
+    {
+      return false;
+    }
+
+    const int last_idx = std::min<int>(points.cols(), cps_.size);
+    const int end_idx = last_idx - order_;
+    const int max_iterations = std::max(0, neural_oracle_precondition_iterations_);
+    if (max_iterations <= 0 || end_idx <= order_)
+    {
+      return false;
+    }
+
+    const double target_margin = std::max(0.0, neural_oracle_precondition_margin_);
+    const double max_step = std::max(1.0e-3, neural_oracle_precondition_max_step_);
+    const double neighbor_spread = std::clamp(neural_oracle_neighbor_spread_, 0.0, 1.0);
+    bool applied_any_shift = false;
+    int total_shifted_points = 0;
+
+    for (int iter = 0; iter < max_iterations; ++iter)
+    {
+      if (!assignNeuralObstacleConstraints(points, nullptr))
+      {
+        break;
+      }
+
+      Eigen::MatrixXd accumulated_shift = Eigen::MatrixXd::Zero(3, last_idx);
+      std::vector<int> hit_count(static_cast<size_t>(last_idx), 0);
+      bool have_active_violation = false;
+
+      for (int i = order_; i < end_idx; ++i)
+      {
+        const NeuralObstacleSample *sample = selectNeuralObstacleSample(points.col(i), i - order_);
+        if (sample == nullptr)
+        {
+          continue;
+        }
+
+        const double signed_distance = (points.col(i) - sample->boundary_point).dot(sample->direction);
+        const double target_distance = cps_.clearance + target_margin;
+        if (signed_distance >= target_distance)
+        {
+          continue;
+        }
+
+        have_active_violation = true;
+        const double deficit = target_distance - signed_distance;
+        const bool near_start = i <= order_ + 2;
+        const double effective_max_step = max_step * (near_start ? 1.8 : 1.0);
+        const double step = std::min(effective_max_step,
+                                     std::max(0.05 * cps_.clearance, (near_start ? 1.1 : 0.85) * deficit));
+        if (step <= 1.0e-6)
+        {
+          continue;
+        }
+
+        const Eigen::Vector3d shift = step * sample->direction;
+        accumulated_shift.col(i) += shift;
+        hit_count[static_cast<size_t>(i)] += 1;
+
+        if (neighbor_spread > 1.0e-6)
+        {
+          if (i - 1 >= order_)
+          {
+            accumulated_shift.col(i - 1) += neighbor_spread * shift;
+            hit_count[static_cast<size_t>(i - 1)] += 1;
+          }
+          if (i + 1 < end_idx)
+          {
+            accumulated_shift.col(i + 1) += neighbor_spread * shift;
+            hit_count[static_cast<size_t>(i + 1)] += 1;
+          }
+        }
+
+        // If the obstacle is directly ahead of the start, move the downstream
+        // corridor together instead of only bending a single local control point.
+        if (near_start)
+        {
+          for (int k = i + 2; k < end_idx; ++k)
+          {
+            const double tail_scale = std::max(0.12, 0.55 * std::exp(-0.45 * static_cast<double>(k - i - 2)));
+            accumulated_shift.col(k) += tail_scale * shift;
+            hit_count[static_cast<size_t>(k)] += 1;
+          }
+        }
+      }
+
+      if (!have_active_violation)
+      {
+        break;
+      }
+
+      int shifted_this_iter = 0;
+      for (int i = order_; i < last_idx; ++i)
+      {
+        const int count = hit_count[static_cast<size_t>(i)];
+        if (count <= 0)
+        {
+          continue;
+        }
+        points.col(i) += accumulated_shift.col(i) / static_cast<double>(count);
+        applied_any_shift = true;
+        ++shifted_this_iter;
+      }
+      total_shifted_points += shifted_this_iter;
+    }
+
+    if (applied_any_shift)
+    {
+      assignNeuralObstacleConstraints(points, nullptr);
+      RCLCPP_INFO(rclcpp::get_logger("neural_oracle"),
+                  "Neural preconditioning shifted %d control points across %d iterations.",
+                  total_shifted_points,
+                  max_iterations);
+    }
+    return applied_any_shift;
+  }
+
+  bool BsplineOptimizer::evaluateNeuralTrajectoryPenetration(const Eigen::MatrixXd &points,
+                                                             bool *near_start_penetration,
+                                                             double *violation_time,
+                                                             double *violation_signed_distance,
+                                                             double *violation_required_clearance,
+                                                             int *violation_local_control_point_index,
+                                                             int *violation_sample_control_point_index) const
+  {
+    if (near_start_penetration != nullptr)
+    {
+      *near_start_penetration = false;
+    }
+    if (violation_time != nullptr)
+    {
+      *violation_time = -1.0;
+    }
+    if (violation_signed_distance != nullptr)
+    {
+      *violation_signed_distance = std::numeric_limits<double>::quiet_NaN();
+    }
+    if (violation_required_clearance != nullptr)
+    {
+      *violation_required_clearance = std::numeric_limits<double>::quiet_NaN();
+    }
+    if (violation_local_control_point_index != nullptr)
+    {
+      *violation_local_control_point_index = -1;
+    }
+    if (violation_sample_control_point_index != nullptr)
+    {
+      *violation_sample_control_point_index = -1;
+    }
+    if (!use_neural_obstacle_oracle_ ||
+        neural_obstacle_samples_.empty() ||
+        points.cols() < order_ + 1 ||
+        bspline_interval_ <= 1.0e-6)
+    {
+      return false;
+    }
+
+    UniformBspline traj(points, 3, bspline_interval_);
+    double tm, tmp;
+    traj.getTimeSpan(tm, tmp);
+    const double horizon_end = tm + (tmp - tm) * 2.0 / 3.0;
+    const double near_start_ramp_horizon = tm + 2.0 * bspline_interval_;
+    const double near_start_limit = tm + 1.2 * bspline_interval_;
+    const double sample_dt = std::max(0.02, bspline_interval_ / 4.0);
+    const int max_local_control_point_index =
+        std::max(0, static_cast<int>(points.cols()) - 2 * order_ - 1);
+    double start_required_clearance = cps_.clearance;
+    {
+      const Eigen::Vector3d start_query_point = traj.evaluateDeBoorT(tm);
+      const NeuralObstacleSample *start_sample = selectNeuralObstacleSample(start_query_point, 0);
+      if (start_sample != nullptr)
+      {
+        const double start_signed_distance =
+            (start_query_point - start_sample->boundary_point).dot(start_sample->direction);
+        if (std::isfinite(start_signed_distance))
+        {
+          start_required_clearance = std::min(cps_.clearance, start_signed_distance);
+        }
+      }
+    }
+
+    for (double t = tm; t <= horizon_end + 1.0e-6; t += sample_dt)
+    {
+      const Eigen::Vector3d query_point = traj.evaluateDeBoorT(std::min(t, horizon_end));
+      const double local_progress = std::max(0.0, (t - tm) / std::max(1.0e-3, bspline_interval_));
+      const int local_control_point_index =
+          std::clamp(static_cast<int>(std::floor(local_progress)), 0, max_local_control_point_index);
+      const NeuralObstacleSample *sample = selectNeuralObstacleSample(query_point, local_control_point_index);
+      if (sample == nullptr)
+      {
+        continue;
+      }
+
+      const double signed_distance = (query_point - sample->boundary_point).dot(sample->direction);
+      double required_clearance = cps_.clearance;
+      if (t < near_start_ramp_horizon)
+      {
+        const double ramp_alpha =
+            std::clamp((t - tm) / std::max(1.0e-3, near_start_ramp_horizon - tm), 0.0, 1.0);
+        required_clearance =
+            start_required_clearance + ramp_alpha * (cps_.clearance - start_required_clearance);
+      }
+
+      if (signed_distance < required_clearance)
+      {
+        if (violation_time != nullptr)
+        {
+          *violation_time = t - tm;
+        }
+        if (violation_signed_distance != nullptr)
+        {
+          *violation_signed_distance = signed_distance;
+        }
+        if (violation_required_clearance != nullptr)
+        {
+          *violation_required_clearance = required_clearance;
+        }
+        if (violation_local_control_point_index != nullptr)
+        {
+          *violation_local_control_point_index = local_control_point_index;
+        }
+        if (violation_sample_control_point_index != nullptr)
+        {
+          *violation_sample_control_point_index = sample->control_point_index;
+        }
+        if (near_start_penetration != nullptr && t <= near_start_limit)
+        {
+          const double near_start_abort_threshold =
+              std::min(0.0, start_required_clearance - 0.05);
+          *near_start_penetration = signed_distance <= near_start_abort_threshold;
+        }
+        return true;
+      }
+    }
+
+    return false;
+  }
 
   // 返回多个安全的控制点集
   std::vector<ControlPoints> BsplineOptimizer::distinctiveTrajs(vector<std::pair<int, int>> segments)
@@ -482,12 +1246,41 @@ namespace ego_planner
   // 初始化控制点
   std::vector<std::pair<int, int>> BsplineOptimizer::initControlPoints(Eigen::MatrixXd &init_points, bool flag_first_init /*= true*/)
   {
+    const double active_clearance = use_neural_obstacle_oracle_ ? neural_obstacle_clearance_ : dist0_;
 
     if (flag_first_init)
     {
-      cps_.clearance = dist0_;
+      cps_.clearance = active_clearance;
       cps_.resize(init_points.cols());
       cps_.points = init_points;
+    }
+    else
+    {
+      cps_.clearance = active_clearance;
+    }
+
+    if (use_neural_obstacle_oracle_)
+    {
+      std::vector<std::pair<int, int>> blank_ret;
+      RCLCPP_INFO(rclcpp::get_logger("initControlPoints"),
+                  "Neural-primary initControlPoints start. cols=%ld first_init=%d samples=%zu clearance=%.3f",
+                  static_cast<long>(init_points.cols()),
+                  flag_first_init,
+                  neural_obstacle_samples_.size(),
+                  cps_.clearance);
+      if (!assignNeuralObstacleConstraints(init_points, nullptr))
+      {
+        RCLCPP_WARN(rclcpp::get_logger("initControlPoints"),
+                    "Neural-primary initControlPoints has no valid neural obstacle constraints.");
+      }
+      else if (preconditionNeuralTrajectory(init_points))
+      {
+        cps_.points = init_points;
+      }
+      RCLCPP_INFO(rclcpp::get_logger("initControlPoints"),
+                  "Neural-primary initControlPoints ready. constraints=%d",
+                  neural_obstacle_constraints_ready_);
+      return blank_ret;
     }
 
     /*** Segment the initial trajectory according to obstacles ***/
@@ -846,6 +1639,80 @@ namespace ego_planner
     return (opt->force_stop_type_ == STOP_FOR_ERROR || opt->force_stop_type_ == STOP_FOR_REBOUND);
   }
 
+  double BsplineOptimizer::reboundStepBound(void *func_data, const double *xp, const double *d, const int n)
+  {
+    (void)xp;
+    static rclcpp::Clock throttle_clock(RCL_STEADY_TIME);
+    auto *opt = reinterpret_cast<BsplineOptimizer *>(func_data);
+    if (opt == nullptr || !opt->use_direct_neural_obstacle_term_)
+    {
+      return std::numeric_limits<double>::infinity();
+    }
+
+    const double base_ctrl_point_step = std::max(0.0, opt->direct_neural_lbfgs_step_bound_);
+    if (base_ctrl_point_step <= 1.0e-6)
+    {
+      return std::numeric_limits<double>::infinity();
+    }
+    if (!opt->direct_neural_last_eval_active_ || opt->direct_neural_last_active_sample_count_ <= 0)
+    {
+      return std::numeric_limits<double>::infinity();
+    }
+
+    double max_direction_norm = 0.0;
+    for (int i = 0; i + 2 < n; i += 3)
+    {
+      const Eigen::Vector3d direction(d[i], d[i + 1], d[i + 2]);
+      max_direction_norm = std::max(max_direction_norm, direction.norm());
+    }
+
+    if (max_direction_norm <= 1.0e-9)
+    {
+      return std::numeric_limits<double>::infinity();
+    }
+
+    double adaptive_scale = 1.0;
+    const bool high_risk_cluster =
+        opt->direct_neural_last_active_sample_count_ >= 6 ||
+        opt->direct_neural_last_raw_traj_weight_sum_ >= 4.0 ||
+        opt->direct_neural_last_min_distance_ <= 0.35;
+    const bool low_confidence = opt->direct_neural_last_mean_support_ <= 0.20;
+    if (high_risk_cluster && low_confidence)
+    {
+      const double support_ref = std::max(1.0e-3, opt->direct_neural_support_target_);
+      const double distance_ref = std::max(1.0e-3, opt->direct_neural_distance_gate_);
+      const double support_risk =
+          std::clamp((support_ref - opt->direct_neural_last_mean_support_) / support_ref, 0.0, 1.0);
+      const double distance_risk =
+          std::clamp((distance_ref - opt->direct_neural_last_min_distance_) / distance_ref, 0.0, 1.0);
+      const double sample_risk =
+          std::clamp((static_cast<double>(opt->direct_neural_last_active_sample_count_) - 6.0) / 4.0, 0.0, 1.0);
+      const double weight_risk =
+          std::clamp((opt->direct_neural_last_raw_traj_weight_sum_ - 4.0) / 4.0, 0.0, 1.0);
+      const double combined_risk =
+          std::clamp(0.35 * support_risk + 0.35 * distance_risk + 0.15 * sample_risk + 0.15 * weight_risk, 0.0, 1.0);
+      adaptive_scale = std::max(0.60, 1.0 - 0.35 * combined_risk);
+    }
+    const double effective_ctrl_point_step = base_ctrl_point_step * adaptive_scale;
+    if (adaptive_scale < 0.999)
+    {
+      RCLCPP_INFO_THROTTLE(
+          rclcpp::get_logger("direct_neural_obstacle"),
+          throttle_clock,
+          1000,
+          "Adaptive direct-neural stepbound active. base=%.3f effective=%.3f scale=%.3f samples=%d min_distance=%.3f mean_support=%.3f raw_traj_weight_sum=%.3f",
+          base_ctrl_point_step,
+          effective_ctrl_point_step,
+          adaptive_scale,
+          opt->direct_neural_last_active_sample_count_,
+          opt->direct_neural_last_min_distance_,
+          opt->direct_neural_last_mean_support_,
+          opt->direct_neural_last_raw_traj_weight_sum_);
+    }
+
+    return effective_ctrl_point_step / max_direction_norm;
+  }
+
   // 利用combineCostRebound计算损失
   double BsplineOptimizer::costFunctionRebound(void *func_data, const double *x, double *grad, const int n)
   {
@@ -962,13 +1829,68 @@ namespace ego_planner
   void BsplineOptimizer::calcDistanceCostRebound(const Eigen::MatrixXd &q, double &cost,
                                                  Eigen::MatrixXd &gradient, int iter_num, double smoothness_cost)
   {
+    static rclcpp::Clock direct_only_throttle_clock(RCL_STEADY_TIME);
+    static rclcpp::Clock direct_warmup_throttle_clock(RCL_STEADY_TIME);
     cost = 0.0;
+    bool direct_term_applied = false;
+    if (use_direct_neural_obstacle_term_)
+    {
+      double direct_cost = 0.0;
+      Eigen::MatrixXd direct_gradient = Eigen::MatrixXd::Zero(gradient.rows(), gradient.cols());
+      if (calcDirectNeuralObstacleCost(q, direct_cost, direct_gradient))
+      {
+        const double activation_scale = directNeuralActivationScale(iter_num);
+        if (activation_scale > 1.0e-6)
+        {
+          cost += activation_scale * direct_cost;
+          gradient += activation_scale * direct_gradient;
+          if (activation_scale < 0.999)
+          {
+            RCLCPP_INFO_THROTTLE(
+                rclcpp::get_logger("direct_neural_obstacle"),
+                direct_warmup_throttle_clock,
+                1000,
+                "Direct neural obstacle warmup active. rebound_round=%d iter=%d activation_scale=%.3f",
+                direct_neural_rebound_round_,
+                iter_num,
+                activation_scale);
+          }
+        }
+        direct_term_applied = true;
+      }
+    }
+    if (use_neural_obstacle_oracle_ && !neural_obstacle_constraints_ready_)
+    {
+      if (neural_obstacle_samples_.empty())
+      {
+        force_stop_type_ = DONT_STOP;
+        if (direct_term_applied)
+        {
+          return;
+        }
+        return;
+      }
+      if (direct_term_applied)
+      {
+        RCLCPP_WARN_THROTTLE(
+            rclcpp::get_logger("direct_neural_obstacle"),
+            direct_only_throttle_clock,
+            1000,
+            "Sample-based neural obstacle constraints are unavailable; proceeding with direct neural obstacle term only.");
+        force_stop_type_ = DONT_STOP;
+        return;
+      }
+      force_stop_type_ = STOP_FOR_ERROR;
+      return;
+    }
     int end_idx = q.cols() - order_;
     double demarcation = cps_.clearance;
     double a = 3 * demarcation, b = -3 * pow(demarcation, 2), c = pow(demarcation, 3);
 
     force_stop_type_ = DONT_STOP;
-    if (iter_num > 3 && smoothness_cost / (cps_.size - 2 * order_) < 0.1) // 0.1 is an experimental value that indicates the trajectory is smooth enough.
+    if (!use_neural_obstacle_oracle_ &&
+        iter_num > 3 &&
+        smoothness_cost / (cps_.size - 2 * order_) < 0.1) // 0.1 is an experimental value that indicates the trajectory is smooth enough.
     {
       check_collision_and_rebound();
     }
@@ -997,6 +1919,591 @@ namespace ego_planner
           gradient.col(i) += -(2.0 * a * dist_err + b) * dist_grad;
         }
       }
+    }
+  }
+
+  double BsplineOptimizer::directNeuralActivationScale(int iter_num) const
+  {
+    const double initial_scale = std::clamp(direct_neural_warmup_initial_scale_, 0.0, 1.0);
+    const int restart_warmup_rounds = std::max(0, direct_neural_restart_warmup_rounds_);
+    const int warmup_iterations = std::max(0, direct_neural_warmup_iterations_);
+
+    const double restart_progress =
+        restart_warmup_rounds <= 0
+            ? 1.0
+            : smoothStep01(static_cast<double>(direct_neural_rebound_round_) /
+                           static_cast<double>(restart_warmup_rounds));
+    const double start_scale = initial_scale + (1.0 - initial_scale) * restart_progress;
+    const double iteration_progress =
+        warmup_iterations <= 0
+            ? 1.0
+            : smoothStep01(static_cast<double>(std::max(0, iter_num)) /
+                           static_cast<double>(warmup_iterations));
+    const double base_scale = start_scale + (1.0 - start_scale) * iteration_progress;
+    const double retry_scale =
+        std::pow(std::clamp(direct_neural_solver_retry_scale_, 0.0, 1.0),
+                 std::max(0, direct_neural_solver_retry_level_));
+    return base_scale * retry_scale;
+  }
+
+  bool BsplineOptimizer::calcDirectNeuralObstacleCost(const Eigen::MatrixXd &q,
+                                                      double &cost,
+                                                      Eigen::MatrixXd &gradient) const
+  {
+    struct DirectSampleEvaluation
+    {
+      EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+      bool active{false};
+      double distance{std::numeric_limits<double>::infinity()};
+      double support{0.0};
+      double raw_severity{0.0};
+      double sample_u{0.0};
+      double gradient_consistency{1.0};
+      double gradient_consistency_scale{1.0};
+      double local_cost{0.0};
+      Eigen::Vector3d direction{Eigen::Vector3d::Zero()};
+      Eigen::Vector3d local_gradient{Eigen::Vector3d::Zero()};
+    };
+
+    static rclcpp::Clock throttle_clock(RCL_STEADY_TIME);
+    direct_neural_last_eval_active_ = false;
+    direct_neural_last_active_sample_count_ = 0;
+    direct_neural_last_min_distance_ = std::numeric_limits<double>::infinity();
+    direct_neural_last_mean_support_ = 1.0;
+    direct_neural_last_mean_traj_weight_ = 0.0;
+    direct_neural_last_raw_traj_weight_sum_ = 0.0;
+    if (!use_direct_neural_obstacle_term_)
+    {
+      return false;
+    }
+    if (!neural_field_runtime_ || !neural_field_runtime_->available())
+    {
+      RCLCPP_WARN_THROTTLE(
+          rclcpp::get_logger("direct_neural_obstacle"),
+          throttle_clock,
+          1000,
+          "Direct neural obstacle term skipped: runtime unavailable.");
+      return false;
+    }
+    if (!neural_field_runtime_->hasLatent())
+    {
+      RCLCPP_WARN_THROTTLE(
+          rclcpp::get_logger("direct_neural_obstacle"),
+          throttle_clock,
+          1000,
+          "Direct neural obstacle term skipped: latent not ready.");
+      return false;
+    }
+    if (!direct_neural_pose_ready_)
+    {
+      RCLCPP_WARN_THROTTLE(
+          rclcpp::get_logger("direct_neural_obstacle"),
+          throttle_clock,
+          1000,
+          "Direct neural obstacle term skipped: pose context not ready.");
+      return false;
+    }
+
+    const int end_idx = q.cols() - order_;
+    if (end_idx <= order_)
+    {
+      return false;
+    }
+
+    const int direct_sample_limit = std::max(1, direct_neural_max_samples_);
+    const int candidate_count = std::max(0, end_idx - order_);
+    const int sample_count = std::min(candidate_count, direct_sample_limit);
+    if (sample_count <= 0)
+    {
+      return false;
+    }
+    std::vector<Eigen::Vector3d> sampled_world_points;
+    std::vector<double> sampled_u_values;
+    sampled_world_points.reserve(static_cast<size_t>(sample_count));
+    sampled_u_values.reserve(static_cast<size_t>(sample_count));
+
+    const double query_dt = std::max(1.0e-3, direct_neural_query_dt_);
+    UniformBspline traj(q, order_, bspline_interval_);
+    const Eigen::VectorXd traj_knot = traj.getKnot();
+    const double traj_duration = std::max(0.0, traj.getTimeSum());
+    if (traj_duration > 1.0e-6)
+    {
+      const int time_sample_count =
+          std::max(2, static_cast<int>(std::ceil(traj_duration / query_dt)) + 1);
+      const double time_sample_scale = std::max(1.0e-3, direct_neural_time_sample_scale_);
+      const int scaled_time_sample_count =
+          std::max(2, static_cast<int>(std::ceil(static_cast<double>(time_sample_count) * time_sample_scale)));
+      const int capped_sample_count = std::min(sample_count, scaled_time_sample_count);
+      for (int k = 0; k < capped_sample_count; ++k)
+      {
+        const double alpha =
+            capped_sample_count <= 1 ? 0.0 : static_cast<double>(k) / static_cast<double>(capped_sample_count - 1);
+        const double t = std::min(traj_duration, alpha * traj_duration);
+        const Eigen::Vector3d world_point = traj.evaluateDeBoorT(t);
+        sampled_world_points.push_back(world_point);
+        sampled_u_values.push_back(t + traj_knot(order_));
+      }
+    }
+
+    if (sampled_world_points.empty())
+    {
+      if (sample_count == candidate_count)
+      {
+        for (int i = order_; i < end_idx; ++i)
+        {
+          sampled_world_points.push_back(q.col(i));
+          sampled_u_values.push_back(traj_knot(i));
+        }
+      }
+      else
+      {
+        const double stride =
+            static_cast<double>(std::max(1, candidate_count - 1)) / static_cast<double>(std::max(1, sample_count - 1));
+        for (int k = 0; k < sample_count; ++k)
+        {
+          int idx = order_ + static_cast<int>(std::round(static_cast<double>(k) * stride));
+          idx = std::clamp(idx, order_, end_idx - 1);
+          if (sampled_world_points.empty() || (sampled_world_points.back() - q.col(idx)).norm() > 1.0e-9)
+          {
+            sampled_world_points.push_back(q.col(idx));
+            sampled_u_values.push_back(traj_knot(idx));
+          }
+        }
+      }
+    }
+    Eigen::MatrixXd body_points(3, static_cast<Eigen::Index>(sampled_world_points.size()));
+    const Eigen::Matrix3d world_to_body = direct_neural_world_orientation_.toRotationMatrix().transpose();
+    for (size_t s = 0; s < sampled_world_points.size(); ++s)
+    {
+      const Eigen::Vector3d world_point = sampled_world_points[s];
+      body_points.col(static_cast<Eigen::Index>(s)) = world_to_body * (world_point - direct_neural_world_position_);
+    }
+    NeuralFieldQueryResult result;
+    if (!neural_field_runtime_->queryDistanceGradientSupport(body_points, result))
+    {
+      RCLCPP_WARN_THROTTLE(
+          rclcpp::get_logger("direct_neural_obstacle"),
+          throttle_clock,
+          1000,
+          "Direct neural obstacle term skipped: runtime query failed.");
+      return false;
+    }
+    if (result.distances.size() != sampled_world_points.size() ||
+        result.supports.size() != sampled_world_points.size() ||
+        result.gradients.size() != sampled_world_points.size())
+    {
+      RCLCPP_WARN_THROTTLE(
+          rclcpp::get_logger("direct_neural_obstacle"),
+          throttle_clock,
+          1000,
+          "Direct neural obstacle term skipped: runtime output size mismatch distances=%zu supports=%zu gradients=%zu expected=%zu.",
+          result.distances.size(),
+          result.supports.size(),
+          result.gradients.size(),
+          sampled_world_points.size());
+      return false;
+    }
+    cost = 0.0;
+    gradient.setZero();
+    const double demarcation = cps_.clearance;
+    const double a = 3 * demarcation;
+    const double b = -3 * std::pow(demarcation, 2);
+    const double c = std::pow(demarcation, 3);
+    const double reliability_discount = std::max(0.0, direct_neural_reliability_penalty_);
+    const double direct_weight = std::max(0.0, direct_neural_weight_scale_);
+    const double support_target = std::clamp(direct_neural_support_target_, 0.0, 1.0);
+    const double support_gain = std::max(1.0e-3, direct_neural_support_gain_);
+    const double distance_gate = std::max(0.0, direct_neural_distance_gate_);
+    const double distance_gate_scale = std::max(1.0e-3, direct_neural_distance_gate_scale_);
+    const double error_soft_cap = std::max(0.0, direct_neural_error_soft_cap_);
+    const double gradient_cap = std::max(1.0e-6, direct_neural_gradient_cap_);
+    const double trajectory_smoothing = std::clamp(direct_neural_trajectory_smoothing_, 0.0, 1.0);
+    const double trajectory_weight_soft_cap = std::max(0.0, direct_neural_trajectory_weight_soft_cap_);
+    const double tail_weight_scale = std::clamp(direct_neural_tail_weight_scale_, 0.0, 1.0);
+    const double gradient_consistency_target = std::clamp(direct_neural_gradient_consistency_target_, -1.0, 1.0);
+    const double gradient_consistency_min_scale = std::clamp(direct_neural_gradient_consistency_min_scale_, 0.0, 1.0);
+    const double severity_scale = std::max({1.0e-3, demarcation, error_soft_cap});
+    const double traj_u_start = traj_knot(order_);
+    const double traj_u_span = std::max(1.0e-6, traj_knot(q.cols()) - traj_u_start);
+    std::vector<DirectSampleEvaluation, Eigen::aligned_allocator<DirectSampleEvaluation>> sample_evals(
+        sampled_world_points.size());
+    std::vector<double> sample_trajectory_weights(sample_evals.size(), 0.0);
+    int active_sample_count = 0;
+    double min_distance = std::numeric_limits<double>::infinity();
+    double support_sum = 0.0;
+    double trajectory_weight_sum = 0.0;
+    double raw_trajectory_weight_sum = 0.0;
+
+    for (size_t s = 0; s < sampled_world_points.size(); ++s)
+    {
+      const double distance = result.distances[s];
+      const double support = std::clamp(result.supports[s], 0.0, 1.0);
+      const Eigen::Vector3d grad_body = result.gradients[s];
+      if (!std::isfinite(distance) || !std::isfinite(support) || !grad_body.allFinite())
+      {
+        continue;
+      }
+
+      const Eigen::Vector3d grad_world = direct_neural_world_orientation_ * grad_body;
+      const double grad_norm = grad_world.norm();
+      if (grad_norm <= 1.0e-6)
+      {
+        continue;
+      }
+
+      const double support_deficit = std::max(0.0, support_target - support);
+      const double support_discount =
+          reliability_discount * (1.0 - std::exp(-support_gain * support_deficit));
+      const double gate_deficit = std::max(0.0, distance_gate - distance);
+      const double distance_discount_gate =
+          1.0 - std::exp(-gate_deficit / distance_gate_scale);
+      const double effective_clearance =
+          distance - distance_discount_gate * support_discount;
+      const double dist_err = cps_.clearance - effective_clearance;
+      if (dist_err <= 0.0)
+      {
+        continue;
+      }
+
+      const Eigen::Vector3d direction = grad_world / grad_norm;
+      const double shaped_dist_err = softCapValue(dist_err, error_soft_cap);
+      const double shaped_dist_err_slope = softCapSlope(dist_err, error_soft_cap);
+      if (shaped_dist_err <= 0.0 || shaped_dist_err_slope <= 1.0e-6)
+      {
+        continue;
+      }
+
+      double sample_cost = 0.0;
+      double sample_grad_coeff = 0.0;
+      if (shaped_dist_err < demarcation)
+      {
+        sample_cost = direct_weight * std::pow(shaped_dist_err, 3);
+        sample_grad_coeff = direct_weight * 3.0 * shaped_dist_err * shaped_dist_err * shaped_dist_err_slope;
+      }
+      else
+      {
+        sample_cost = direct_weight * (a * shaped_dist_err * shaped_dist_err + b * shaped_dist_err + c);
+        sample_grad_coeff = direct_weight * (2.0 * a * shaped_dist_err + b) * shaped_dist_err_slope;
+      }
+
+      sample_evals[s].active = true;
+      sample_evals[s].distance = distance;
+      sample_evals[s].support = support;
+      sample_evals[s].raw_severity = std::clamp(shaped_dist_err / severity_scale, 0.0, 1.0);
+      sample_evals[s].sample_u = std::clamp(sampled_u_values[s], traj_knot(order_), traj_knot(q.cols()));
+      sample_evals[s].local_cost = sample_cost;
+      sample_evals[s].direction = direction;
+      sample_evals[s].local_gradient = smoothCapGradient(-sample_grad_coeff * direction, gradient_cap);
+    }
+    double gradient_consistency_sum = 0.0;
+    int gradient_consistency_count = 0;
+    for (size_t s = 0; s < sample_evals.size(); ++s)
+    {
+      auto &sample_eval = sample_evals[s];
+      if (!sample_eval.active)
+      {
+        continue;
+      }
+
+      double cosine_sum = 0.0;
+      double cosine_weight_sum = 0.0;
+      for (int direction_sign : {-1, 1})
+      {
+        int idx = static_cast<int>(s) + direction_sign;
+        while (idx >= 0 && idx < static_cast<int>(sample_evals.size()))
+        {
+          const auto &neighbor = sample_evals[static_cast<size_t>(idx)];
+          if (neighbor.active)
+          {
+            const double cosine =
+                std::clamp(sample_eval.direction.dot(neighbor.direction), -1.0, 1.0);
+            const double weight = 0.5 * (sample_eval.support + neighbor.support) + 0.5;
+            cosine_sum += weight * cosine;
+            cosine_weight_sum += weight;
+            break;
+          }
+          idx += direction_sign;
+        }
+      }
+
+      const double local_consistency =
+          cosine_weight_sum > 1.0e-6 ? cosine_sum / cosine_weight_sum : 1.0;
+      double consistency_progress = 1.0;
+      if (gradient_consistency_target < 0.999999)
+      {
+        consistency_progress =
+            std::clamp((local_consistency - gradient_consistency_target) /
+                           (1.0 - gradient_consistency_target),
+                       0.0,
+                       1.0);
+      }
+      const double consistency_scale =
+          gradient_consistency_min_scale +
+          (1.0 - gradient_consistency_min_scale) * smoothStep01(consistency_progress);
+      sample_eval.gradient_consistency = local_consistency;
+      sample_eval.gradient_consistency_scale = consistency_scale;
+      gradient_consistency_sum += local_consistency;
+      ++gradient_consistency_count;
+    }
+    for (size_t s = 0; s < sample_evals.size(); ++s)
+    {
+      const auto &sample_eval = sample_evals[s];
+      if (!sample_eval.active)
+      {
+        continue;
+      }
+
+      const double raw_severity = sample_eval.raw_severity;
+      double smooth_severity_sum = 0.0;
+      double smooth_severity_weight = 0.0;
+      for (int delta = -1; delta <= 1; ++delta)
+      {
+        const int idx = static_cast<int>(s) + delta;
+        if (idx < 0 || idx >= static_cast<int>(sample_evals.size()))
+        {
+          continue;
+        }
+        const double kernel = (delta == 0) ? 2.0 : 1.0;
+        smooth_severity_sum += kernel * sample_evals[static_cast<size_t>(idx)].raw_severity;
+        smooth_severity_weight += kernel;
+      }
+      const double smooth_severity =
+          smooth_severity_weight > 1.0e-6 ? smooth_severity_sum / smooth_severity_weight : raw_severity;
+      const double envelope = raw_severity * smooth_severity;
+      const double progress =
+          std::clamp((sample_eval.sample_u - traj_u_start) / traj_u_span, 0.0, 1.0);
+      const double position_weight =
+          tail_weight_scale + (1.0 - tail_weight_scale) * (1.0 - smoothStep01(progress));
+      const double trajectory_weight =
+          ((1.0 - trajectory_smoothing) + trajectory_smoothing * envelope) *
+          position_weight *
+          sample_eval.gradient_consistency_scale;
+      if (trajectory_weight <= 1.0e-6)
+      {
+        continue;
+      }
+
+      sample_trajectory_weights[s] = trajectory_weight;
+      raw_trajectory_weight_sum += trajectory_weight;
+    }
+
+    const double aggregate_scale = softCapAggregateScale(raw_trajectory_weight_sum, trajectory_weight_soft_cap);
+    for (size_t s = 0; s < sample_evals.size(); ++s)
+    {
+      const auto &sample_eval = sample_evals[s];
+      const double trajectory_weight = aggregate_scale * sample_trajectory_weights[s];
+      if (!sample_eval.active || trajectory_weight <= 1.0e-6)
+      {
+        continue;
+      }
+
+      min_distance = std::min(min_distance, sample_eval.distance);
+      support_sum += sample_eval.support;
+      trajectory_weight_sum += trajectory_weight;
+      ++active_sample_count;
+      cost += trajectory_weight * sample_eval.local_cost;
+
+      const Eigen::Vector3d sample_gradient = trajectory_weight * sample_eval.local_gradient;
+      const double sample_u = sample_eval.sample_u;
+      const int span = findKnotSpan(traj_knot, static_cast<int>(q.cols()), order_, sample_u);
+      const std::vector<double> basis = evaluateNonZeroBasis(traj_knot, span, order_, sample_u);
+      double valid_weight_sum = 0.0;
+      for (int local = 0; local <= order_; ++local)
+      {
+        const int idx = span - order_ + local;
+        const double weight = basis[static_cast<size_t>(local)];
+        if (idx >= order_ && idx < end_idx)
+        {
+          valid_weight_sum += weight;
+        }
+      }
+      if (valid_weight_sum <= 1.0e-6)
+      {
+        const int fallback_idx = std::clamp(span - order_ / 2, order_, end_idx - 1);
+        gradient.col(fallback_idx) += sample_gradient;
+      }
+      else
+      {
+        for (int local = 0; local <= order_; ++local)
+        {
+          const int idx = span - order_ + local;
+          const double weight = basis[static_cast<size_t>(local)];
+          if (idx < order_ || idx >= end_idx)
+          {
+            continue;
+          }
+          gradient.col(idx) += (weight / valid_weight_sum) * sample_gradient;
+        }
+      }
+    }
+    if (active_sample_count > 0)
+    {
+      direct_neural_last_eval_active_ = true;
+      direct_neural_last_active_sample_count_ = active_sample_count;
+      direct_neural_last_min_distance_ = min_distance;
+      direct_neural_last_mean_support_ = support_sum / static_cast<double>(active_sample_count);
+      direct_neural_last_mean_traj_weight_ = trajectory_weight_sum / static_cast<double>(active_sample_count);
+      direct_neural_last_raw_traj_weight_sum_ = raw_trajectory_weight_sum;
+      RCLCPP_INFO_THROTTLE(
+          rclcpp::get_logger("direct_neural_obstacle"),
+          throttle_clock,
+          1000,
+          "Direct neural obstacle term active. samples=%d min_distance=%.3f mean_support=%.3f mean_traj_weight=%.3f mean_grad_consistency=%.3f aggregate_scale=%.3f raw_traj_weight_sum=%.3f",
+          active_sample_count,
+          min_distance,
+          direct_neural_last_mean_support_,
+          direct_neural_last_mean_traj_weight_,
+          gradient_consistency_count > 0 ? gradient_consistency_sum / static_cast<double>(gradient_consistency_count) : 1.0,
+          aggregate_scale,
+          raw_trajectory_weight_sum);
+    }
+    else
+    {
+      RCLCPP_INFO_THROTTLE(
+          rclcpp::get_logger("direct_neural_obstacle"),
+          throttle_clock,
+          1000,
+          "Direct neural obstacle term evaluated but produced no active penalties. samples=%zu",
+          sampled_world_points.size());
+    }
+
+    return true;
+  }
+
+  void BsplineOptimizer::calcNeuralGuidanceCost(const Eigen::MatrixXd &q, double &cost,
+                                                Eigen::MatrixXd &gradient)
+  {
+    cost = 0.0;
+    if (use_neural_obstacle_oracle_)
+    {
+      return;
+    }
+    if (!use_neural_guidance_ || neural_obstacle_samples_.empty())
+    {
+      return;
+    }
+
+    int end_idx = q.cols() - order_;
+    const double penalty_cap = std::max(neural_guidance_min_penalty_, neural_guidance_penalty_cap_);
+    const double softness = std::max(1.0e-3, neural_guidance_softness_);
+    const double max_dist_err = std::max(0.0, neural_guidance_max_dist_err_);
+    const double query_distance_scale = std::max(1.0e-3, neural_guidance_query_distance_scale_);
+    std::vector<const NeuralObstacleSample *> indexed_samples;
+    if (use_indexed_neural_guidance_)
+    {
+      indexed_samples.assign(std::max(0, end_idx - order_), nullptr);
+      for (const auto &sample : neural_obstacle_samples_)
+      {
+        if (sample.support < neural_obstacle_min_support_)
+        {
+          continue;
+        }
+        if (sample.control_point_index < 0 ||
+            sample.control_point_index >= static_cast<int>(indexed_samples.size()))
+        {
+          continue;
+        }
+        indexed_samples[static_cast<size_t>(sample.control_point_index)] = &sample;
+      }
+    }
+
+    for (auto i = order_; i < end_idx; ++i)
+    {
+      const Eigen::Vector3d ctrl_point = q.col(i);
+      double best_dist = std::numeric_limits<double>::infinity();
+      Eigen::Vector3d best_direction = Eigen::Vector3d::Zero();
+      const NeuralObstacleSample *best_sample = nullptr;
+      bool found_candidate = false;
+      double contribution_scale = 1.0;
+      int local_control_point_index = i - order_;
+      double aligned_dist = std::numeric_limits<double>::infinity();
+      Eigen::Vector3d aligned_direction = Eigen::Vector3d::Zero();
+      double aligned_weight_scale = 1.0;
+      const NeuralObstacleSample *aligned_sample_ptr = nullptr;
+      bool have_aligned_candidate = false;
+
+      if (use_indexed_neural_guidance_ &&
+          local_control_point_index >= 0 &&
+          local_control_point_index < static_cast<int>(indexed_samples.size()))
+      {
+        const NeuralObstacleSample *aligned_sample =
+            indexed_samples[static_cast<size_t>(local_control_point_index)];
+        if (aligned_sample != nullptr &&
+            aligned_sample->support >= neural_obstacle_min_support_ &&
+            aligned_sample->penalty >= indexed_guidance_min_penalty_ &&
+            (ctrl_point - aligned_sample->query_point).norm() <= indexed_guidance_max_alignment_distance_)
+        {
+          aligned_dist = (ctrl_point - aligned_sample->boundary_point).dot(aligned_sample->direction);
+          aligned_direction = aligned_sample->direction;
+          aligned_weight_scale = aligned_sample->weight_scale;
+          aligned_sample_ptr = aligned_sample;
+          have_aligned_candidate = true;
+        }
+      }
+
+      for (const auto &sample : neural_obstacle_samples_)
+      {
+        if (sample.support < neural_obstacle_min_support_)
+        {
+          continue;
+        }
+        if ((ctrl_point - sample.query_point).norm() > neural_guidance_max_sample_distance_)
+        {
+          continue;
+        }
+
+        double dist = (ctrl_point - sample.boundary_point).dot(sample.direction);
+        if (dist < best_dist)
+        {
+          best_dist = dist;
+          best_direction = sample.direction;
+          contribution_scale = sample.weight_scale;
+          best_sample = &sample;
+          found_candidate = true;
+        }
+      }
+
+      if (have_aligned_candidate)
+      {
+        if (!found_candidate || aligned_dist >= best_dist - indexed_guidance_max_distance_gap_)
+        {
+          best_dist = aligned_dist;
+          best_direction = aligned_direction;
+          found_candidate = true;
+          contribution_scale = aligned_weight_scale * indexed_neural_guidance_weight_scale_;
+          best_sample = aligned_sample_ptr;
+        }
+      }
+
+      if (!found_candidate || best_sample == nullptr)
+      {
+        continue;
+      }
+
+      double dist_err = cps_.clearance - best_dist;
+      if (dist_err < 0.0)
+      {
+        continue;
+      }
+      if (max_dist_err > 1.0e-6)
+      {
+        dist_err = std::min(dist_err, max_dist_err);
+      }
+
+      double query_distance = (ctrl_point - best_sample->query_point).norm();
+      double proximity_scale = std::exp(-query_distance / query_distance_scale);
+      double penalty_scale = std::clamp(best_sample->penalty / penalty_cap, 0.0, 1.0);
+      double guidance_scale = contribution_scale * proximity_scale * penalty_scale;
+      if (guidance_scale <= 1.0e-6)
+      {
+        continue;
+      }
+
+      double denom = dist_err + softness;
+      double local_cost = guidance_scale * dist_err * dist_err / denom;
+      double local_grad_coeff = guidance_scale * dist_err * (dist_err + 2.0 * softness) / (denom * denom);
+      cost += local_cost;
+      gradient.col(i) += -local_grad_coeff * best_direction;
     }
   }
 
@@ -1297,6 +2804,31 @@ namespace ego_planner
   // 检查是否有障碍物？
   bool BsplineOptimizer::check_collision_and_rebound(void)
   {
+    if (use_neural_obstacle_oracle_)
+    {
+      std::vector<std::pair<int, int>> violating_segments;
+      if (!assignNeuralObstacleConstraints(cps_.points, &violating_segments))
+      {
+        force_stop_type_ = STOP_FOR_ERROR;
+        return false;
+      }
+      if (!violating_segments.empty())
+      {
+        preconditionNeuralTrajectory(cps_.points);
+        violating_segments.clear();
+        if (!assignNeuralObstacleConstraints(cps_.points, &violating_segments))
+        {
+          force_stop_type_ = STOP_FOR_ERROR;
+          return false;
+        }
+      }
+      if (!violating_segments.empty())
+      {
+        force_stop_type_ = STOP_FOR_REBOUND;
+        return true;
+      }
+      return false;
+    }
 
     int end_idx = cps_.size - order_;
 
@@ -1540,6 +3072,13 @@ namespace ego_planner
   // 使用L-BFGS方法对目标函数进行优化，得到光滑、无碰撞、动力学可行、与其他无人机碰撞、结束项的轨迹。
   bool BsplineOptimizer::rebound_optimize(double &final_cost)
   {
+    if (use_neural_obstacle_oracle_ && !neural_obstacle_samples_.empty() && !neural_obstacle_constraints_ready_)
+    {
+      RCLCPP_WARN(rclcpp::get_logger("rebound_optimize"),
+                  "Neural-primary rebound optimize aborted: obstacle oracle constraints are unavailable.");
+      return false;
+    }
+
     iter_num_ = 0;
     int start_id = order_;
     // int end_id = this->cps_.size - order_; //Fixed end
@@ -1553,6 +3092,9 @@ namespace ego_planner
     bool flag_force_return, flag_occ, success;
     new_lambda2_ = lambda2_;
     constexpr int MAX_RESART_NUMS_SET = 3;
+    const int max_restart_nums =
+        use_neural_obstacle_oracle_ ? std::max(MAX_RESART_NUMS_SET, neural_oracle_max_restart_nums_)
+                                    : MAX_RESART_NUMS_SET;
     do
     {
       /* ---------- prepare ---------- */
@@ -1562,6 +3104,8 @@ namespace ego_planner
       flag_force_return = false;
       flag_occ = false;
       success = false;
+      direct_neural_rebound_round_ = restart_nums;
+      direct_neural_solver_retry_level_ = 0;
 
       // 控制点数组初始化
       double q[variable_num_];
@@ -1570,14 +3114,18 @@ namespace ego_planner
       // 初始化L-BFGS算法的参数
       lbfgs::lbfgs_parameter_t lbfgs_params;
       lbfgs::lbfgs_load_default_parameters(&lbfgs_params);
-      lbfgs_params.mem_size = 16; // 算法保存的历史优化步数
+      lbfgs_params.mem_size = std::max(1, direct_neural_lbfgs_mem_size_); // 算法保存的历史优化步数
       lbfgs_params.max_iterations = 200;
-      lbfgs_params.g_epsilon = 0.01;
+      lbfgs_params.g_epsilon = std::max(0.0, direct_neural_lbfgs_g_epsilon_);
+      lbfgs_params.f_dec_coeff = std::clamp(direct_neural_lbfgs_f_dec_coeff_, 1.0e-8, 0.499999);
+      lbfgs_params.s_curv_coeff =
+          std::clamp(direct_neural_lbfgs_curvature_coeff_, lbfgs_params.f_dec_coeff + 1.0e-6, 0.999999);
+      lbfgs_params.max_linesearch = std::max(1, direct_neural_lbfgs_max_linesearch_);
 
       /* ---------- optimize ---------- */
       t1 = rclcpp::Clock().now();
       // 执行优化
-      int result = lbfgs::lbfgs_optimize(variable_num_, q, &final_cost, BsplineOptimizer::costFunctionRebound, NULL, BsplineOptimizer::earlyExit, this, &lbfgs_params);
+      int result = lbfgs::lbfgs_optimize(variable_num_, q, &final_cost, BsplineOptimizer::costFunctionRebound, BsplineOptimizer::reboundStepBound, BsplineOptimizer::earlyExit, this, &lbfgs_params);
       t2 = rclcpp::Clock().now();
       double time_ms = (t2 - t1).seconds() * 1000;
       double total_time_ms = (t2 - t0).seconds() * 1000;
@@ -1606,33 +3154,71 @@ namespace ego_planner
         }
 
         /*** collision check, phase 2 ***/
-        // 创建均匀的B样条曲线
-        UniformBspline traj = UniformBspline(cps_.points, 3, bspline_interval_);
-        // 开始时间，结束时间
-        double tm, tmp;
-        traj.getTimeSpan(tm, tmp);
-        // 计算时间步长
-        double t_step = (tmp - tm) / ((traj.evaluateDeBoorT(tmp) - traj.evaluateDeBoorT(tm)).norm() / grid_map_->getResolution());
-        // 遍历轨迹的前2/3部分进行障碍物检测
-        for (double t = tm; t < tmp * 2 / 3; t += t_step) // Only check the closest 2/3 partition of the whole trajectory.
+        if (use_neural_obstacle_oracle_)
         {
-          flag_occ = grid_map_->getInflateOccupancy(traj.evaluateDeBoorT(t));
-          if (flag_occ)
+          std::vector<std::pair<int, int>> violating_segments;
+          if (!assignNeuralObstacleConstraints(cps_.points, &violating_segments))
           {
-            // cout << "hit_obs, t=" << t << " P=" << traj.evaluateDeBoorT(t).transpose() << endl;
-
-            // 如果在前三个控制点范围内检测到了碰撞则视为不可行
-            if (t <= bspline_interval_) // First 3 control points in obstacles!
+            RCLCPP_WARN(rclcpp::get_logger("rebound_optimize"),
+                        "Neural-primary collision check lost obstacle constraints.");
+            return false;
+          }
+          bool near_start_penetration = false;
+          double violation_time = -1.0;
+          double violation_signed_distance = std::numeric_limits<double>::quiet_NaN();
+          double violation_required_clearance = std::numeric_limits<double>::quiet_NaN();
+          int violation_local_cp = -1;
+          int violation_sample_cp = -1;
+          flag_occ = evaluateNeuralTrajectoryPenetration(cps_.points,
+                                                         &near_start_penetration,
+                                                         &violation_time,
+                                                         &violation_signed_distance,
+                                                         &violation_required_clearance,
+                                                         &violation_local_cp,
+                                                         &violation_sample_cp);
+          if (near_start_penetration)
+          {
+            RCLCPP_WARN(rclcpp::get_logger("rebound_optimize"),
+                        "Neural-primary collision check reports penetration near the first control points. t=%.3f signed=%.3f required=%.3f local_cp=%d sample_cp=%d. Restarting with refreshed neural constraints.",
+                        violation_time,
+                        violation_signed_distance,
+                        violation_required_clearance,
+                        violation_local_cp,
+                        violation_sample_cp);
+            restart_nums++;
+            initControlPoints(cps_.points, false);
+            new_lambda2_ *= 2;
+            if (restart_nums < max_restart_nums)
             {
-              // cout << cps_.points.col(1).transpose() << "\n"
-              //      << cps_.points.col(2).transpose() << "\n"
-              //      << cps_.points.col(3).transpose() << "\n"
-              //      << cps_.points.col(4).transpose() << endl;
-              RCLCPP_WARN(rclcpp::get_logger("rebound_optimize"), "First 3 control points in obstacles! return false, t=%f", t);
-              return false;
+              continue;
             }
+            return false;
+          }
+        }
+        else
+        {
+          // 创建均匀的B样条曲线
+          UniformBspline traj = UniformBspline(cps_.points, 3, bspline_interval_);
+          // 开始时间，结束时间
+          double tm, tmp;
+          traj.getTimeSpan(tm, tmp);
+          // 计算时间步长
+          double t_step = (tmp - tm) / ((traj.evaluateDeBoorT(tmp) - traj.evaluateDeBoorT(tm)).norm() / grid_map_->getResolution());
+          // 遍历轨迹的前2/3部分进行障碍物检测
+          for (double t = tm; t < tmp * 2 / 3; t += t_step) // Only check the closest 2/3 partition of the whole trajectory.
+          {
+            flag_occ = grid_map_->getInflateOccupancy(traj.evaluateDeBoorT(t));
+            if (flag_occ)
+            {
+              // 如果在前三个控制点范围内检测到了碰撞则视为不可行
+              if (t <= bspline_interval_) // First 3 control points in obstacles!
+              {
+                RCLCPP_WARN(rclcpp::get_logger("rebound_optimize"), "First 3 control points in obstacles! return false, t=%f", t);
+                return false;
+              }
 
-            break;
+              break;
+            }
           }
         }
 
@@ -1709,13 +3295,31 @@ namespace ego_planner
       }
       else
       {
+        const bool retryable_solver_error =
+            use_direct_neural_obstacle_term_ &&
+            (result == lbfgs::LBFGSERR_ROUNDING_ERROR ||
+             result == lbfgs::LBFGSERR_MAXIMUMLINESEARCH ||
+             result == lbfgs::LBFGSERR_MINIMUMSTEP);
+        if (retryable_solver_error &&
+            direct_neural_solver_retry_level_ < std::max(0, direct_neural_solver_retry_attempts_))
+        {
+          ++direct_neural_solver_retry_level_;
+          RCLCPP_WARN(rclcpp::get_logger("rebound_optimize"),
+                      "Solver error. Return = %d, %s. Retrying seed with reduced direct-neural activation retry=%d/%d retry_scale=%.3f.",
+                      result,
+                      lbfgs::lbfgs_strerror(result),
+                      direct_neural_solver_retry_level_,
+                      std::max(0, direct_neural_solver_retry_attempts_),
+                      std::clamp(direct_neural_solver_retry_scale_, 0.0, 1.0));
+          continue;
+        }
         RCLCPP_WARN(rclcpp::get_logger("rebound_optimize"), 
                                         "Solver error. Return = %d, %s. Skip this planning.", result, lbfgs::lbfgs_strerror(result));
         // while (rclcpp::ok());
       }
 
     } while (
-        ((flag_occ || ((min_ellip_dist_ != INIT_min_ellip_dist_) && (min_ellip_dist_ > swarm_clearance_))) && restart_nums < MAX_RESART_NUMS_SET) ||
+        ((flag_occ || ((min_ellip_dist_ != INIT_min_ellip_dist_) && (min_ellip_dist_ > swarm_clearance_))) && restart_nums < max_restart_nums) ||
         (flag_force_return && force_stop_type_ == STOP_FOR_REBOUND && rebound_times <= 20));
 
     return success;
@@ -1807,10 +3411,11 @@ namespace ego_planner
     memcpy(cps_.points.data() + 3 * order_, x, n * sizeof(x[0]));
 
     /* ---------- evaluate cost and gradient ---------- */
-    double f_smoothness, f_distance, f_feasibility /*, f_mov_objs*/, f_swarm, f_terminal;
+    double f_smoothness, f_distance, f_neural_guidance, f_feasibility /*, f_mov_objs*/, f_swarm, f_terminal;
 
     Eigen::MatrixXd g_smoothness = Eigen::MatrixXd::Zero(3, cps_.size);
     Eigen::MatrixXd g_distance = Eigen::MatrixXd::Zero(3, cps_.size);
+    Eigen::MatrixXd g_neural_guidance = Eigen::MatrixXd::Zero(3, cps_.size);
     Eigen::MatrixXd g_feasibility = Eigen::MatrixXd::Zero(3, cps_.size);
     // Eigen::MatrixXd g_mov_objs = Eigen::MatrixXd::Zero(3, cps_.size);
     Eigen::MatrixXd g_swarm = Eigen::MatrixXd::Zero(3, cps_.size);
@@ -1818,16 +3423,18 @@ namespace ego_planner
 
     calcSmoothnessCost(cps_.points, f_smoothness, g_smoothness);
     calcDistanceCostRebound(cps_.points, f_distance, g_distance, iter_num_, f_smoothness);
+    calcNeuralGuidanceCost(cps_.points, f_neural_guidance, g_neural_guidance);
     calcFeasibilityCost(cps_.points, f_feasibility, g_feasibility);
     // calcMovingObjCost(cps_.points, f_mov_objs, g_mov_objs);
     calcSwarmCost(cps_.points, f_swarm, g_swarm);
     calcTerminalCost(cps_.points, f_terminal, g_terminal);
 
-    f_combine = lambda1_ * f_smoothness + new_lambda2_ * f_distance + lambda3_ * f_feasibility + new_lambda2_ * f_swarm + lambda2_ * f_terminal;
+    double neural_weight = new_lambda2_ * lambda_neural_guidance_;
+    f_combine = lambda1_ * f_smoothness + new_lambda2_ * f_distance + neural_weight * f_neural_guidance + lambda3_ * f_feasibility + new_lambda2_ * f_swarm + lambda2_ * f_terminal;
     // f_combine = lambda1_ * f_smoothness + new_lambda2_ * f_distance + lambda3_ * f_feasibility + new_lambda2_ * f_mov_objs;
     // printf("origin %f %f %f %f\n", f_smoothness, f_distance, f_feasibility, f_combine);
 
-    Eigen::MatrixXd grad_3D = lambda1_ * g_smoothness + new_lambda2_ * g_distance + lambda3_ * g_feasibility + new_lambda2_ * g_swarm + lambda2_ * g_terminal;
+    Eigen::MatrixXd grad_3D = lambda1_ * g_smoothness + new_lambda2_ * g_distance + neural_weight * g_neural_guidance + lambda3_ * g_feasibility + new_lambda2_ * g_swarm + lambda2_ * g_terminal;
     // Eigen::MatrixXd grad_3D = lambda1_ * g_smoothness + new_lambda2_ * g_distance + lambda3_ * g_feasibility + new_lambda2_ * g_mov_objs;
     memcpy(grad, grad_3D.data() + 3 * order_, n * sizeof(grad[0]));
   }

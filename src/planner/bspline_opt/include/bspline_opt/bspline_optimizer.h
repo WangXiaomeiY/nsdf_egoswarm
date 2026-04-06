@@ -4,11 +4,14 @@
 #include <Eigen/Eigen>
 #include <path_searching/dyn_a_star.h>
 #include <bspline_opt/uniform_bspline.h>
+#include <bspline_opt/neural_field_runtime.h>
 #include <plan_env/grid_map.h>
 #include <plan_env/obj_predictor.h>
 #include <rclcpp/rclcpp.hpp>
 #include "bspline_opt/lbfgs.hpp"
 #include <traj_utils/plan_container.hpp>
+#include <limits>
+#include <memory>
 
 // Gradient and elasitc band optimization
 
@@ -103,6 +106,19 @@ namespace ego_planner
     void setBsplineInterval(const double &ts);
     void setSwarmTrajs(SwarmTrajData *swarm_trajs_ptr);
     void setDroneId(const int drone_id);
+    void setNeuralObstacleSamples(const std::vector<Eigen::Vector3d> &query_points,
+                                  const std::vector<Eigen::Vector3d> &clearance_gradients,
+                                  const std::vector<double> &clearances,
+                                  const std::vector<double> &supports,
+                                  const std::vector<double> &penalties,
+                                  const std::vector<int> &control_point_indices,
+                                  double weight_scale = 1.0);
+    void setDirectNeuralContext(const std::vector<float> &latent,
+                                const Eigen::Vector3d &world_position,
+                                const Eigen::Quaterniond &world_orientation);
+    void setDirectNeuralLatent(const std::vector<float> &latent);
+    void clearDirectNeuralContext();
+    void clearNeuralObstacleSamples();
 
     // optional inputs
     void setGuidePath(const vector<Eigen::Vector3d> &guide_pt);
@@ -125,6 +141,12 @@ namespace ego_planner
 
     inline int getOrder(void) { return order_; }
     inline double getSwarmClearance(void) { return swarm_clearance_; }
+    inline bool usingNeuralObstacleOracle(void) const { return use_neural_obstacle_oracle_; }
+    inline bool usingDirectNeuralObstacleTerm(void) const { return use_direct_neural_obstacle_term_; }
+    inline double getObstacleClearance(void) const
+    {
+      return use_neural_obstacle_oracle_ ? neural_obstacle_clearance_ : dist0_;
+    }
 
   private:
     GridMap::Ptr grid_map_;
@@ -159,6 +181,57 @@ namespace ego_planner
     double lambda2_, new_lambda2_; // distance weight
     double lambda3_;               // feasibility weight
     double lambda4_;               // curve fitting
+    bool use_neural_guidance_{false};
+    bool use_neural_obstacle_oracle_{false};
+    bool use_direct_neural_obstacle_term_{false};
+    bool use_indexed_neural_guidance_{false};
+    double lambda_neural_guidance_{0.03};
+    double indexed_neural_guidance_weight_scale_{0.35};
+    double indexed_guidance_max_alignment_distance_{0.3};
+    double indexed_guidance_min_penalty_{0.03};
+    double indexed_guidance_max_distance_gap_{0.2};
+    double neural_guidance_max_sample_distance_{0.6};
+    double neural_guidance_min_penalty_{1.0e-2};
+    double neural_guidance_penalty_cap_{0.03};
+    double neural_guidance_softness_{0.15};
+    double neural_guidance_query_distance_scale_{0.35};
+    double neural_guidance_max_dist_err_{0.35};
+    double neural_obstacle_min_support_{0.5};
+    double neural_obstacle_clearance_{0.2};
+    double direct_neural_query_dt_{0.08};
+    int direct_neural_max_samples_{48};
+    double direct_neural_time_sample_scale_{1.0};
+    double direct_neural_weight_scale_{0.4};
+    double direct_neural_reliability_penalty_{0.7};
+    double direct_neural_support_target_{0.6};
+    double direct_neural_support_gain_{8.0};
+    double direct_neural_distance_gate_{0.8};
+    double direct_neural_distance_gate_scale_{0.12};
+    double direct_neural_error_soft_cap_{0.3};
+    double direct_neural_gradient_cap_{0.6};
+    double direct_neural_trajectory_smoothing_{0.5};
+    double direct_neural_trajectory_weight_soft_cap_{0.0};
+    double direct_neural_tail_weight_scale_{1.0};
+    double direct_neural_gradient_consistency_target_{0.0};
+    double direct_neural_gradient_consistency_min_scale_{1.0};
+    double direct_neural_lbfgs_step_bound_{0.0};
+    int direct_neural_lbfgs_mem_size_{16};
+    double direct_neural_lbfgs_g_epsilon_{0.01};
+    double direct_neural_lbfgs_f_dec_coeff_{1.0e-4};
+    double direct_neural_lbfgs_curvature_coeff_{0.7};
+    int direct_neural_lbfgs_max_linesearch_{80};
+    double direct_neural_solver_retry_scale_{0.5};
+    int direct_neural_solver_retry_attempts_{0};
+    double direct_neural_warmup_initial_scale_{0.7};
+    int direct_neural_warmup_iterations_{4};
+    int direct_neural_restart_warmup_rounds_{1};
+    std::string direct_neural_runtime_backend_{"none"};
+    std::string direct_neural_checkpoint_path_;
+    int neural_oracle_max_restart_nums_{6};
+    int neural_oracle_precondition_iterations_{5};
+    double neural_oracle_precondition_margin_{0.08};
+    double neural_oracle_precondition_max_step_{0.35};
+    double neural_oracle_neighbor_spread_{0.45};
 
     int a;
     //
@@ -167,6 +240,8 @@ namespace ego_planner
 
     int variable_num_;              // optimization variables
     int iter_num_;                  // iteration of the solver
+    int direct_neural_rebound_round_{0};
+    int direct_neural_solver_retry_level_{0};
     Eigen::VectorXd best_variable_; //
     double min_cost_;               //
 
@@ -176,6 +251,32 @@ namespace ego_planner
     double min_ellip_dist_;
 
     ControlPoints cps_;
+
+    struct NeuralObstacleSample
+    {
+      EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+      Eigen::Vector3d query_point;
+      Eigen::Vector3d boundary_point;
+      Eigen::Vector3d direction;
+      double clearance;
+      double support{1.0};
+      double penalty;
+      double weight_scale{1.0};
+      int control_point_index{-1};
+    };
+
+    std::vector<NeuralObstacleSample, Eigen::aligned_allocator<NeuralObstacleSample>> neural_obstacle_samples_;
+    bool neural_obstacle_constraints_ready_{false};
+    std::unique_ptr<NeuralFieldRuntime> neural_field_runtime_;
+    Eigen::Vector3d direct_neural_world_position_{Eigen::Vector3d::Zero()};
+    Eigen::Quaterniond direct_neural_world_orientation_{Eigen::Quaterniond::Identity()};
+    bool direct_neural_pose_ready_{false};
+    mutable bool direct_neural_last_eval_active_{false};
+    mutable int direct_neural_last_active_sample_count_{0};
+    mutable double direct_neural_last_min_distance_{std::numeric_limits<double>::infinity()};
+    mutable double direct_neural_last_mean_support_{1.0};
+    mutable double direct_neural_last_mean_traj_weight_{0.0};
+    mutable double direct_neural_last_raw_traj_weight_sum_{0.0};
 
     /* cost function */
     /* calculate each part of cost function with control points q as input */
@@ -188,12 +289,16 @@ namespace ego_planner
     void calcFeasibilityCost(const Eigen::MatrixXd &q, double &cost, Eigen::MatrixXd &gradient);
     void calcTerminalCost(const Eigen::MatrixXd &q, double &cost, Eigen::MatrixXd &gradient);
     void calcDistanceCostRebound(const Eigen::MatrixXd &q, double &cost, Eigen::MatrixXd &gradient, int iter_num, double smoothness_cost);
+    bool calcDirectNeuralObstacleCost(const Eigen::MatrixXd &q, double &cost, Eigen::MatrixXd &gradient) const;
+    double directNeuralActivationScale(int iter_num) const;
+    void calcNeuralGuidanceCost(const Eigen::MatrixXd &q, double &cost, Eigen::MatrixXd &gradient);
     void calcMovingObjCost(const Eigen::MatrixXd &q, double &cost, Eigen::MatrixXd &gradient);
     void calcSwarmCost(const Eigen::MatrixXd &q, double &cost, Eigen::MatrixXd &gradient);
     void calcFitnessCost(const Eigen::MatrixXd &q, double &cost, Eigen::MatrixXd &gradient);
     bool check_collision_and_rebound(void);
 
     static int earlyExit(void *func_data, const double *x, const double *g, const double fx, const double xnorm, const double gnorm, const double step, int n, int k, int ls);
+    static double reboundStepBound(void *func_data, const double *xp, const double *d, const int n);
     static double costFunctionRebound(void *func_data, const double *x, double *grad, const int n);
     static double costFunctionRefine(void *func_data, const double *x, double *grad, const int n);
 
@@ -201,6 +306,16 @@ namespace ego_planner
     bool refine_optimize();
     void combineCostRebound(const double *x, double *grad, double &f_combine, const int n);
     void combineCostRefine(const double *x, double *grad, double &f_combine, const int n);
+    const NeuralObstacleSample *selectNeuralObstacleSample(const Eigen::Vector3d &ctrl_point, int local_control_point_index) const;
+    bool assignNeuralObstacleConstraints(const Eigen::MatrixXd &points, std::vector<std::pair<int, int>> *violating_segments = nullptr);
+    bool preconditionNeuralTrajectory(Eigen::MatrixXd &points);
+    bool evaluateNeuralTrajectoryPenetration(const Eigen::MatrixXd &points,
+                                            bool *near_start_penetration = nullptr,
+                                            double *violation_time = nullptr,
+                                            double *violation_signed_distance = nullptr,
+                                            double *violation_required_clearance = nullptr,
+                                            int *violation_local_control_point_index = nullptr,
+                                            int *violation_sample_control_point_index = nullptr) const;
 
     /* for benckmark evaluation only */
   public:

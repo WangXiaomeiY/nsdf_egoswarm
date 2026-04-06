@@ -9,8 +9,8 @@ if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options(-Wall -Wextra -Wpedantic)
 endif()
 
-set(ENABLE_CUDA false)
-# set(ENABLE_CUDA true)
+option(ENABLE_CUDA "Build CUDA-based true depth renderer" OFF)
+set(LOCAL_SENSING_CUDA_ARCH "86" CACHE STRING "CUDA SM architecture for true depth renderer (e.g. 75, 86, 89)")
 
 
 if(BUILD_TESTING)
@@ -27,19 +27,11 @@ endif()
 
 if(ENABLE_CUDA)
   find_package(CUDA REQUIRED)
-  set(CUDA_NVCC_FLAGS ${CUDA_NVCC_FLAGS};-O3 -use_fast_math)
-  set(CUDA_NVCC_FLAGS 
-#       -gencode arch=compute_20,code=sm_20;
-#       -gencode arch=compute_20,code=sm_21;
-#       -gencode arch=compute_30,code=sm_30;
-#       -gencode arch=compute_35,code=sm_35;
-#       -gencode arch=compute_50,code=sm_50;
-#       -gencode arch=compute_52,code=sm_52; 
-#       -gencode arch=compute_60,code=sm_60;
-#       -gencode arch=compute_61,code=sm_61;
-      # -gencode arch=compute_75,code=sm_75;
-      -gencode arch=compute_89,code=sm_89;
-  ) 
+  message(STATUS "local_sensing: ENABLE_CUDA=ON, target sm_${LOCAL_SENSING_CUDA_ARCH}")
+  set(
+    CUDA_NVCC_FLAGS
+    "${CUDA_NVCC_FLAGS};-O3;-use_fast_math;-gencode=arch=compute_${LOCAL_SENSING_CUDA_ARCH},code=sm_${LOCAL_SENSING_CUDA_ARCH}"
+  )
 
   set(CUDA_PROPAGATE_HOST_FLAGS OFF)
 
@@ -99,6 +91,7 @@ if(ENABLE_CUDA)
     Boost
   )
   target_link_libraries(pcl_render_node depth_render_cuda)
+  set(LOCAL_SENSING_INSTALL_TARGET pcl_render_node)
 
 else(ENABLE_CUDA)
 
@@ -124,9 +117,9 @@ else(ENABLE_CUDA)
     ${quadrotor_msgs_INCLUDE_DIRS}
   )
 
-  add_executable(pcl_render_node src/pointcloud_render_node.cpp)
+  add_executable(pointcloud_render_node src/pointcloud_render_node.cpp)
 
-  ament_target_dependencies(pcl_render_node
+  ament_target_dependencies(pointcloud_render_node
     rclcpp
     pcl_ros
     sensor_msgs
@@ -135,11 +128,12 @@ else(ENABLE_CUDA)
     quadrotor_msgs
     Boost
   )
+  set(LOCAL_SENSING_INSTALL_TARGET pointcloud_render_node)
 
 endif(ENABLE_CUDA)
 
 # Install setup
-install(TARGETS pcl_render_node
+install(TARGETS ${LOCAL_SENSING_INSTALL_TARGET}
   DESTINATION lib/${PROJECT_NAME})
 
 # 安装 params 文件
